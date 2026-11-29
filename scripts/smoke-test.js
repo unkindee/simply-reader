@@ -32,7 +32,11 @@ module.exports = async (win, app) => {
   const errors = []
   win.webContents.on('console-message', e => { if ((e.level === 'error' || /Uncaught|TypeError/.test(e.message)) && !/Content Security Policy/.test(e.message)) errors.push(e.message) })
   const check = (name, ok, extra = '') => log(ok ? 'PASS' : 'FAIL', name, extra)
-  const shot = async name => fs.writeFileSync(path.join(OUT, name + '.png'), (await win.capturePage()).toPNG())
+  // capturePage fails while the window is hidden (UnknownVizError): a missing screenshot isn't a failure
+  const shot = async name => {
+    try { fs.writeFileSync(path.join(OUT, name + '.png'), (await win.capturePage()).toPNG()) }
+    catch (e) { log('  (no screenshot of', name + ':', e.message + ')') }
+  }
   const key = (keyCode) => { for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode }) }
 
   // Page turns wait for animation frames, which Chromium stops while the window is covered:
