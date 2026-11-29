@@ -1,16 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- the open book of the desktop icon (drawn in its 512-unit space, scaled into the safe zone) -->
+<!-- the open book of the desktop icon (docs/icon.svg), drawn in its 512-unit space and scaled into
+     the 66 dp safe zone: two rust pages with lines of text -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp" android:height="108dp"
     android:viewportWidth="108" android:viewportHeight="108">
-    <group android:scaleX="0.15" android:scaleY="0.15" android:translateX="15.6" android:translateY="15.6">
-        <path android:fillColor="#40FFFFFF"
-            android:strokeColor="#FFFFFFFF" android:strokeWidth="30"
-            android:strokeLineJoin="round" android:strokeLineCap="round"
-            android:pathData="M114,124 Q190,108 256,140 L256,398 Q190,366 114,374 Z" />
-        <path android:fillColor="#40FFFFFF"
-            android:strokeColor="#FFFFFFFF" android:strokeWidth="30"
-            android:strokeLineJoin="round" android:strokeLineCap="round"
-            android:pathData="M398,124 Q322,108 256,140 L256,398 Q322,366 398,374 Z" />
+    <group android:scaleX="0.155" android:scaleY="0.155" android:translateX="14.32" android:translateY="13.24">
+        <path android:fillColor="#FFB4532A"
+            android:pathData="M244,158 Q186,120 104,128 L104,382 Q186,374 244,406 Z" />
+        <path android:fillColor="#FFB4532A"
+            android:pathData="M268,158 Q326,120 408,128 L408,382 Q326,374 268,406 Z" />
+        <path android:strokeColor="#FFF4ECD8" android:strokeWidth="16" android:strokeLineCap="round"
+            android:pathData="M140,196 Q180,188 214,204 M140,246 Q180,238 214,254 M140,296 Q180,288 214,304" />
+        <path android:strokeColor="#FFF4ECD8" android:strokeWidth="16" android:strokeLineCap="round"
+            android:pathData="M298,204 Q332,188 372,196 M298,254 Q332,238 372,246 M298,304 Q332,288 372,296" />
     </group>
 </vector>

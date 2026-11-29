@@ -45,6 +45,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `src/renderer/fonts/` | Atkinson Hyperlegible (OFL) |
 | `vendor/foliate-js/` | Third-party engine, with a few local patches (see [Vendor patches](#vendor-patches)) |
 | `dist/` | Build output (exes, `win-unpacked/`). Git-ignored; releases are published on GitHub as `SimplyReader-Setup-<version>.exe` and `SimplyReader-Portable-<version>.exe` |
+| `docs/icon.svg` | The app icon's source: render it to the 512 px `src/renderer/icon.png` (window, installers, Linux packages; electron-builder makes the `.ico` from it). The Android launcher icon (`mobile/android/app/src/main/res/drawable/ic_launcher_*.xml`) draws the same shapes and must be changed with it |
 | `docs/screenshots/` | README screenshots, taken at 1440×900 from a sandbox library of public-domain Standard Ebooks titles. Never use the user's own books or data for them |
 
 ## Process model and security

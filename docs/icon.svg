@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Simply Reader's icon (the source of src/renderer/icon.png): an open book, two rust pages
+       on the sepia theme's paper. The Android launcher icon draws the same shapes. -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#f4ecd8" stroke="#dccfae" stroke-width="6"/>
+  <path d="M244 158Q186 120 104 128V382Q186 374 244 406Z" fill="#b4532a"/>
+  <path d="M268 158Q326 120 408 128V382Q326 374 268 406Z" fill="#b4532a"/>
+  <path d="M140 196Q180 188 214 204M140 246Q180 238 214 254M140 296Q180 288 214 304" fill="none" stroke="#f4ecd8" stroke-width="16" stroke-linecap="round"/>
+  <path d="M298 204Q332 188 372 196M298 254Q332 238 372 246M298 304Q332 288 372 296" fill="none" stroke="#f4ecd8" stroke-width="16" stroke-linecap="round"/>
+</svg>

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- themed icons (Android 13+) use only the shape: the two pages, without the lines, which a
+     one-colour icon can't cut out -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.155" android:scaleY="0.155" android:translateX="14.32" android:translateY="13.24">
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M244,158 Q186,120 104,128 L104,382 Q186,374 244,406 Z" />
+        <path android:fillColor="#FFFFFFFF"
+            android:pathData="M268,158 Q326,120 408,128 L408,382 Q326,374 268,406 Z" />
+    </group>
+</vector>

@@ -2,4 +2,5 @@
 <resources>
     <color name="startup">#1D1D21</color>
     <color name="brand">#C8693D</color>
+    <color name="icon_paper">#F4ECD8</color> <!-- behind the book on the splash screen, as on the icon -->
 </resources>
