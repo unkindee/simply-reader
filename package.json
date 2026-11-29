@@ -10,7 +10,7 @@
   "private": true,
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --win nsis portable",
+    "dist": "electron-builder --win nsis && node scripts/portable.js",
     "dist:linux": "electron-builder --linux AppImage deb rpm"
   },
   "build": {
@@ -28,17 +28,13 @@
     },
     "win": {
       "target": [
-        "nsis",
-        "portable"
+        "nsis"
       ],
       "icon": "src/renderer/icon.png"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true
-    },
-    "portable": {
-      "artifactName": "SimplyReader-Portable-${version}.exe"
     },
     "linux": {
       "target": [
