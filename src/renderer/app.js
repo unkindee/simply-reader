@@ -595,7 +595,7 @@ function renderLibrary() {
   if (!books.length && total) grid.replaceChildren(el('div', { class: 'empty-note', text: q ? 'No books match your search.' : 'No books here yet.' }))
   $$('#lib-mode button').forEach(b => b.classList.toggle('active', b.dataset.mode === libMode))
   hideShelfTip()
-  if (libMode === 'shelf') { grid.className = ''; if (books.length) renderShelf(books); return }
+  if (libMode === 'shelf') { clearListSelection(); grid.className = ''; if (books.length) renderShelf(books); return }
   if (libMode === 'list') { renderList(books); return }
   clearListSelection()
   grid.className = 'grid'
@@ -2058,9 +2058,17 @@ function showView(name) {
   if (name === 'library') document.title = 'Simply Reader'
 }
 
-async function openBook(path) {
+// Opening and closing run one at a time: a second open (Enter held on a card, two files sent
+// by Explorer) or a second close (Back pressed twice) waits for the first, instead of both
+// working on the same `view` and `current`.
+let readerQueue = Promise.resolve()
+function inReaderQueue(job) { return (readerQueue = readerQueue.then(() => job(), () => job())) }
+function openBook(path) { return inReaderQueue(() => openBookNow(path)) }
+function closeBook() { return inReaderQueue(closeBookNow) }
+
+async function openBookNow(path) {
   if (current?.path === path && view) return showView('reader')
-  await closeBook()
+  await closeBookNow()
   showLoading('Opening…')
   try {
     const [id, { name, file, book }] = await Promise.all([api.bookId(path), loadFile(path)])
@@ -2128,7 +2136,7 @@ async function openBook(path) {
     view.renderer.focusView?.()
   } catch (e) {
     console.error(e)
-    await closeBook()
+    await closeBookNow()
     showView('library')
     const msg = /not supported/i.test(e.message) ? 'This file type is not supported'
       : /drm|encrypt/i.test(e.message) ? 'This book is DRM-protected and cannot be opened'
@@ -2147,7 +2155,7 @@ $('#history-back').onclick = () => {
   $('#history-back').hidden = true
 }
 
-async function closeBook() {
+async function closeBookNow() {
   hidePopovers(); closePanels(); closeImageViewer()
   await flushBookPrefs()
   if (bookPrefs && Object.keys(bookPrefs).length) { bookPrefs = {}; mergeSettings() }
@@ -2155,11 +2163,12 @@ async function closeBook() {
   rememberOpenBook(null)
   pageAnim?.finish()
   flushReading()
-  readFraction = null; readPage = null
   await flushPosition()
   try { view.close() } catch (e) { console.error(e) }
   view.remove()
   view = null; current = null; lastLoc = null; annotations = []; bookmarks = []; linkFollowed = false
+  // after the awaits: a relocate during them would otherwise carry this book's page into the next
+  readFraction = null; readPage = null
   syncBookLayout()
   pagerJob++; pager = null; pagerCache = new Map(); clearTimeout(pagerTimer)
   fxlLayers = []
@@ -2795,16 +2804,17 @@ const isSpread = () => !view.isFixedLayout && (view.renderer.feet?.length ?? 1) 
 function navigateAndSettle(side) {
   return new Promise(resolve => {
     const before = lastLoc?.cfi
+    const v = view
     let settled = false
     const done = moved => {
       if (settled) return
       settled = true
-      view?.removeEventListener('relocate', onRelocate)
+      v.removeEventListener('relocate', onRelocate)
       clearTimeout(timer)
       resolve(moved)
     }
     const onRelocate = () => nextFrame().then(nextFrame).then(() => done(true))
-    view.addEventListener('relocate', onRelocate)
+    v.addEventListener('relocate', onRelocate)
     const timer = setTimeout(() => done(lastLoc?.cfi !== before), 2000)
     Promise.resolve(navSide(side)).then(() => setTimeout(() => done(lastLoc?.cfi !== before), 30))
   })
@@ -2832,12 +2842,13 @@ async function turnPage(side) {
     return navSide(side)
   if (pageCapturing) return
   pageCapturing = true
+  const turning = view // the turn belongs to this view; another book may be open by the end
   // A turn still running is finished and painted first: the capture is the last painted frame,
   // and a half-faded page would otherwise be baked into the next turn's image.
   if (pageAnim) {
     pageAnim.finish()
     await nextFrame()
-    if (!view) { pageCapturing = false; return }
+    if (view !== turning) { pageCapturing = false; return }
   }
   const stage = $('#stage')
   const s = stage.getBoundingClientRect()
@@ -2854,24 +2865,32 @@ async function turnPage(side) {
     const img = new Image()
     img.src = url
     await img.decode()
-    if (!view) throw new Error('closed')
+    if (view !== turning) throw new Error('closed')
     overlay = buildPageOverlay(url, r, side, effect, { x: r.left - s.left, y: r.top - s.top })
     stage.append(overlay.el)
     await nextFrame()
+    if (view !== turning) throw new Error('closed')
   } catch {
     pageCapturing = false
+    overlay?.el.remove()
     if (url) URL.revokeObjectURL(url)
-    return view && navSide(side)
+    return view === turning && navSide(side)
   }
-  // the page underneath jumps: the overlay is the animation (the swipe slide is put back after)
-  const slide = view.renderer.hasAttribute('animated')
-  if (slide) view.renderer.removeAttribute('animated')
-  const moved = await navigateAndSettle(side)
-  if (slide) view?.renderer?.setAttribute('animated', '')
-  pageCapturing = false
+  // The book can be closed (Android's Back) while it turns: pageCapturing must always be
+  // cleared and the picture taken away, or no page would ever turn again.
   const cleanup = () => { overlay.el.remove(); URL.revokeObjectURL(url) }
-  if (!moved || !view) return cleanup()
-  pageAnim = overlay.play(cleanup)
+  let moved = false
+  try {
+    // the page underneath jumps: the overlay is the animation (the swipe slide is put back after)
+    const slide = turning.renderer.hasAttribute('animated')
+    if (slide) turning.renderer.removeAttribute('animated')
+    moved = await navigateAndSettle(side)
+    if (slide) turning.renderer?.setAttribute('animated', '')
+  } finally {
+    pageCapturing = false
+    if (!moved || view !== turning) cleanup()
+  }
+  if (moved && view === turning) pageAnim = overlay.play(cleanup)
 }
 
 // CSS cubic-bezier() as a function of time, for motion that is sampled in JS

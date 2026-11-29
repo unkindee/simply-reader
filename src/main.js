@@ -100,8 +100,9 @@ const loadLibrary = () => (libraryLoad ??= ready()
   .then(() => readJSON(LIBRARY_FILE, { books: {} }))
   .then(l => (library = l))
   .then(relocateLegacyPaths)
-  .then(migrateToStoredBooks)
-  .then(() => library))
+  .then(migrateToStoredBooks))
+  // a restore replaces the object, so callers always get the live one, not the first
+  .then(() => library)
 const saveLibrary = () => writeJSON(LIBRARY_FILE, library)
 let settings = null // kept in memory; settings.json is only written, never re-read
 let settingsLoad = null
@@ -509,8 +510,7 @@ let stats = null
 let statsLoad = null
 const loadStats = () => (statsLoad ??= ready().then(() => readJSON(STATS_FILE, {})).then(s => {
   stats = { days: {}, books: {}, ...s }
-  return stats
-}))
+})).then(() => stats) // the live object (a restore replaces it)
 ipcMain.handle('stats-get', () => loadStats())
 ipcMain.handle('stats-add', async (_e, add) => {
   await loadStats()
@@ -706,6 +706,14 @@ async function finishInterruptedRestore() {
   await Promise.all([rmDir(STAGING_DIR), rmDir(REPLACED_DIR)])
 }
 
+// A name in dir that no file has yet: two restores in the same minute (or restoring the
+// safety copy itself, to undo one) must never write over an earlier safety copy.
+async function unusedPath(dir, name) {
+  let p = path.join(dir, name)
+  for (let n = 2; await exists(p); n++) p = path.join(dir, numbered(name, n))
+  return p
+}
+
 // replace the library with a backup; what was there is saved to BACKUPS_DIR first
 async function restoreBackup(file) {
   const bk = await openBackup(file)
@@ -714,7 +722,7 @@ async function restoreBackup(file) {
   try {
     // keep what's being replaced (an empty library has nothing worth keeping)
     if (Object.keys(library.books ?? {}).length)
-      safety = await createBackup(path.join(BACKUPS_DIR, `Before restore ${ymdhm()}.zip`))
+      safety = await createBackup(await unusedPath(BACKUPS_DIR, `Before restore ${ymdhm()}.zip`))
     next = await stageRestore(bk)
   } catch (e) {
     await rmDir(STAGING_DIR).catch(() => {})

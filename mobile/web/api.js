@@ -114,14 +114,13 @@ let library = null, libraryLoad = null
 const loadLibrary = () => (libraryLoad ??= ready().then(() => readJSON('library.json', { books: {} })).then(l => {
   library = l && typeof l === 'object' ? l : { books: {} }
   library.books ??= {}
-  return library
-}))
+})).then(() => library) // the live object (a restore replaces it)
 const saveLibrary = () => writeJSON('library.json', library)
 let settings = null, settingsLoad = null
 const loadSettings = () => (settingsLoad ??= ready().then(() => readJSON('settings.json', {})).then(s => (settings = s && typeof s === 'object' ? s : {})))
 const saveSettings = () => writeJSON('settings.json', settings)
 let stats = null, statsLoad = null
-const loadStats = () => (statsLoad ??= ready().then(() => readJSON('stats.json', {})).then(s => (stats = { days: {}, books: {}, ...s })))
+const loadStats = () => (statsLoad ??= ready().then(() => readJSON('stats.json', {})).then(s => { stats = { days: {}, books: {}, ...s } })).then(() => stats)
 
 // ---------------------------------------------------------------- library
 async function libraryGet() {
@@ -442,7 +441,10 @@ async function restoreBackup(file) {
   try {
     // keep what's being replaced (an empty library has nothing worth keeping)
     if (Object.keys(library.books ?? {}).length) {
-      const name = `Before restore ${ymdhm()}.zip`
+      // never over an earlier safety copy (two restores in the same minute)
+      const taken = new Set(await listDir(SAFETY_DIR))
+      let name = `Before restore ${ymdhm()}.zip`
+      for (let n = 2; taken.has(name); n++) name = numbered(`Before restore ${ymdhm()}.zip`, n)
       await createBackup(`${SAFETY_DIR}/${name}`, 'files')
       safety = name
       const old = (await listDir(SAFETY_DIR)).filter(n => /^Before restore .*\.zip$/.test(n)).sort().reverse().slice(SAFETY_KEEP)

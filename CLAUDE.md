@@ -24,7 +24,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 - `npm run dist` fails or hangs if Simply Reader (installed or portable) is running, because it locks files. Ask the user to close it first. If electron-builder is left hanging, kill its processes.
 - **The portable exe is our own launcher** (`scripts/portable.js`), not electron-builder's `portable` target, which unpacks the whole app (~360 MB) into `%TEMP%` at every launch and deletes it on exit (~4 s here, ~8 s with Defender's scan, before anything shows). The script packs `dist/win-unpacked` into a 7z archive (the settings electron-builder uses, readable by its Nsis7z plugin) and builds a silent NSIS launcher with electron-builder's own makensis. The launcher unpacks a version once into `%LOCALAPPDATA%\Simply Reader Portable\<version>`, with a "Setting up…" note. `unpacked.txt`, written last, holds a build id (app.asar hash), so a cut-short unpack or a rebuild of the same version is unpacked again. One launcher at a time checks and unpacks (a named mutex), so a second double-click during "Setting up…" waits instead of deleting the first one's files. It then starts the app with the same arguments, in the folder the launcher was started in (so relative paths on the command line still work), and exits; later launches show the library in ~0.3 s. After an unpack it deletes other versions' folders, except one whose exe is locked (running). To test a packaged build away from the real library, pass `--user-data-dir=<dir>`: Electron then uses it as `userData`.
 - `npm run dist:linux` runs on Linux (or in a Linux container): the `.rpm` needs `rpmbuild` (the `rpm` package). It builds for the machine's architecture; add `--x64` / `--arm64` for others. On an ARM machine electron-builder's bundled `fpm` doesn't run: install it (`gem install fpm`) and set `USE_SYSTEM_FPM=true`. Don't publish an ARM64 AppImage: electron-builder's ARM AppImage stub needs `libz.so`, which only development packages provide (the x86_64 one is fine).
-- There's no test suite or linter. Verify changes by driving the real app (see [Testing](#testing)).
+- There's no unit test suite or linter. Verify changes by driving the real app: `scripts/smoke-test.js` covers the main flows (see [Testing](#testing)).
 - After a user-visible change the user expects `npm run dist` to be run, so both exes are up to date.
 
 ## Files
@@ -37,6 +37,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `src/shared/rules.mjs` | Library rules shared by desktop main (through `require()`) and the Android adapter: allowed library fields, goals and stats cleaning, `portableName`, look-up URLs and the book-details search ranking. Plain ESM, no Node or DOM |
 | `mobile/` | The Android version (Capacitor). See [Android](#android) and `mobile/README.md` |
 | `scripts/portable.js` | Builds the portable exe (run by `npm run dist`, see [Commands](#commands)). Not part of the app |
+| `scripts/smoke-test.js` | Desktop smoke test, run in a sandbox (see [Testing](#testing)). Not part of the app |
 | `src/files.js` | `rename()` that retries for a few seconds when Windows (antivirus, indexing, OneDrive) briefly locks a file |
 | `src/renderer/index.html` | All markup: library, reader, popovers, `<dialog>`s, and the inline SVG icon sprite (`<symbol id="i-…">`) |
 | `src/renderer/app.js` (~3,650 lines) | All renderer logic, split into commented sections (see below) |
@@ -273,6 +274,7 @@ Never test against the user's real library (`%APPDATA%\Simply Reader`) unless th
   - Replace native dialogs by assigning `dialog.showSaveDialog` / `dialog.showOpenDialog`.
   - Print lines with a prefix and grep for them.
 - Example (Git Bash): `SIMPLY_READER_APPDATA="$SB" SIMPLY_READER_TEST_SCRIPT="$SB/test.js" timeout 120 npx electron . 2>&1 | grep '^TEST'`.
+- **Smoke test:** `SIMPLY_READER_APPDATA="$SB" SIMPLY_READER_TEST_SCRIPT="$PWD/scripts/smoke-test.js" timeout 300 npx electron . 2>&1 | grep '^TEST'` makes synthetic books in the sandbox and checks import, opening and closing (including twice at once and during a page turn), backup and restore. Every line should be `TEST PASS`. Run it after changing the reader, library or backup code.
 - You can also run `npx electron . --remote-debugging-port=9339` and drive the page over CDP.
 - Module-scope `let`/`const` in app.js aren't on `window`. Reach state through the DOM, `window.api`, or the files on disk.
 - Always look at screenshots after UI changes (light and dark themes, narrow widths).
