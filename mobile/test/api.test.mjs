@@ -172,6 +172,19 @@ test('a failed write rejects (so the window keeps it pending) and the next save 
   assert.equal(readLib().books[id].cfi, 'epubcfi(/6/4)')
 })
 
+test('reading time whose save failed is counted once when the window sends it again', async () => {
+  const api = await loadApi()
+  const add = { day: '2026-04-02', ms: 60000, pages: 3, bookId: sha16('sr-book:Moby Dick.epub') }
+  const before = (await api.stats.get()).books[add.bookId] ?? 0
+  fake.failWrites = true
+  await assert.rejects(api.stats.add(add), /disk full/)
+  fake.failWrites = false
+  await api.stats.add(add) // flushReading keeps what failed and sends it again
+  const st = await api.stats.get()
+  assert.deepEqual(st.days['2026-04-02'], { ms: 60000, pages: 3 })
+  assert.equal(st.books[add.bookId], before + 60000)
+})
+
 test('stats.get returns a copy', async () => {
   const api = await loadApi()
   const a = await api.stats.get()

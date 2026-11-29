@@ -6,7 +6,7 @@
 // Books are referred to as "sr-book:<file name>", the file being filesDir/books/<file name>.
 // A book's id is sha1(ref).slice(0, 16), the desktop formula applied to the ref.
 import {
-  LIBRARY_FIELDS, cleanGoals, applyStatsAdd, portableName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
+  LIBRARY_FIELDS, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo,
 } from '../shared/rules.mjs'
 
@@ -204,7 +204,17 @@ async function chooseImage() {
 // ---------------------------------------------------------------- stats, goals, settings
 async function statsAdd(add) {
   await loadStats()
-  if (applyStatsAdd(stats, add)) await writeJSON('stats.json', stats)
+  const a = cleanStatsAdd(add)
+  if (!a || !applyStatsAdd(stats, a)) return structuredClone(stats)
+  try {
+    await writeJSON('stats.json', stats)
+  } catch (e) {
+    // the window keeps what failed and sends it again: take it back out, or it would count twice
+    const d = stats.days[a.day]
+    if (d) { d.ms = Math.max(0, d.ms - a.ms); d.pages = Math.max(0, d.pages - a.pages) }
+    if (a.bookId && stats.books[a.bookId] != null) stats.books[a.bookId] = Math.max(0, stats.books[a.bookId] - a.ms)
+    throw e
+  }
   return structuredClone(stats)
 }
 
@@ -346,7 +356,7 @@ async function stageRestore(bk) {
     let p = entry.path
     if (isPlainName(zipName) && isSupportedName(zipName) && bk.has('books/' + zipName)) {
       // stored under a name every system accepts (a backup made elsewhere may use others)
-      const safe = portableName(zipName)
+      const safe = fitName(portableName(zipName))
       let fileName = safe
       for (let n = 2; staged.has(fileName.toLowerCase()); n++) fileName = numbered(safe, n)
       p = 'sr-book:' + fileName

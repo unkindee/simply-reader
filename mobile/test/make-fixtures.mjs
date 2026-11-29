@@ -3,6 +3,7 @@
 // sample.epub has several chapters of generated text, a picture, a footnote, an external link,
 // and hostile content that must never run: a <script>, an inline event handler and a
 // javascript: link. If any of them ran, it would set data-pwned on the app's <body>.
+// fixed.epub is a pre-paginated book with text on each page (highlights, quick turns).
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -86,6 +87,43 @@ await writeZip(path.join(dir, 'sample.epub'), [
   ...chapters.map(c => ({ name: `OEBPS/${c.file}`, data: Buffer.from(c.html) })),
 ])
 console.log('wrote', path.join(dir, 'sample.epub'))
+
+// fixed.epub: six pre-paginated pages of text (as in children's books and cookbooks), large
+// enough that the reader draws them scaled down
+{
+  const pages = Array.from({ length: 6 }, (_, i) => ({ id: `p${i + 1}`, file: `page${i + 1}.xhtml`,
+    html: `<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="en" xml:lang="en">
+<head><title>Page ${i + 1}</title><meta name="viewport" content="width=1200, height=1600"/>
+<style>body { margin: 0; width: 1200px; height: 1600px; font: 40px/1.4 serif } p { position: absolute; left: 300px; width: 800px }</style></head>
+<body><p id="t" style="top: 600px">Page ${i + 1}. ${sentence()} ${sentence()}</p></body>
+</html>` }))
+  const opf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid" xml:lang="en">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="uid">urn:uuid:7f6c1c66-0000-4000-8000-simplyreader02</dc:identifier>
+<dc:title>The Fixed Test Book</dc:title>
+<dc:creator>Test Author</dc:creator>
+<dc:language>en</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+<meta property="rendition:layout">pre-paginated</meta>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+${pages.map(p => `<item id="${p.id}" href="${p.file}" media-type="application/xhtml+xml"/>`).join('\n')}
+</manifest>
+<spine>${pages.map(p => `<itemref idref="${p.id}"/>`).join('')}</spine>
+</package>`
+  await writeZip(path.join(dir, 'fixed.epub'), [
+    { name: 'mimetype', data: Buffer.from('application/epub+zip') },
+    { name: 'META-INF/container.xml', data: Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`) },
+    { name: 'OEBPS/content.opf', data: Buffer.from(opf) },
+    { name: 'OEBPS/nav.xhtml', data: Buffer.from(xhtml('Contents', `<nav epub:type="toc"><h1>Contents</h1><ol>${pages.map((p, i) => `<li><a href="${p.file}">Page ${i + 1}</a></li>`).join('')}</ol></nav>`)) },
+    ...pages.map(p => ({ name: `OEBPS/${p.file}`, data: Buffer.from(p.html) })),
+  ])
+  console.log('wrote', path.join(dir, 'fixed.epub'))
+}
 
 // sample.cbz: three generated pages
 await writeZip(path.join(dir, 'sample.cbz'), [1, 2, 3].map(n => ({ name: `page-${n}.png`, data: png(600 + n, 900) })))

@@ -49,6 +49,9 @@ export class FixedLayout extends HTMLElement {
     // one are kept.
     #frames = new Map() // spread index -> { left, right } or { center }, plus `ready`
     #gen = 0
+    // (Simply Reader patch) the spread a turn is loading: #index changes only once it's shown,
+    // so quick turns count from here and add up instead of repeating or undoing each other
+    #target = -1
     #prepareTimer
     constructor() {
         super()
@@ -340,22 +343,31 @@ export class FixedLayout extends HTMLElement {
     async goToSpread(index, side, reason) {
         if (index < 0 || index > this.#spreads.length - 1) return
         if (index === this.#index) {
+            this.#gen++ // a turn still loading is dropped: this spread stays
+            this.#target = index
             this.#render(side)
             return
         }
         // (Simply Reader patch) the new pages are loaded and drawn before they replace the old
         // ones, and the move is reported once they're on screen; a newer turn wins
         const gen = ++this.#gen
+        this.#target = index
         let entry
         try {
             entry = await this.#prepare(index)
         } catch (e) {
             if (gen !== this.#gen) return
+            this.#target = this.#index
             throw e
         }
         if (gen !== this.#gen) return
         const shown = this.#sideOf(entry, side)
-        await this.#draw(entry, this.#layout(entry, shown).scale)
+        try {
+            await this.#draw(entry, this.#layout(entry, shown).scale)
+        } catch (e) {
+            if (gen === this.#gen) this.#target = this.#index
+            throw e
+        }
         if (gen !== this.#gen) return
         this.#show(index, entry, shown)
         this.#reportLocation(reason)
@@ -373,11 +385,16 @@ export class FixedLayout extends HTMLElement {
         const { index, side } = this.getSpreadOf(section)
         await this.goToSpread(index, side)
     }
+    #turning() {
+        return this.#target !== -1 && this.#target !== this.#index
+    }
     async next() {
+        if (this.#turning()) return this.goToSpread(this.#target + 1, this.rtl ? 'right' : 'left', 'page')
         const s = this.rtl ? this.#goLeft() : this.#goRight()
         if (!s) return this.goToSpread(this.#index + 1, this.rtl ? 'right' : 'left', 'page')
     }
     async prev() {
+        if (this.#turning()) return this.goToSpread(this.#target - 1, this.rtl ? 'left' : 'right', 'page')
         const s = this.rtl ? this.#goRight() : this.#goLeft()
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }

@@ -35,6 +35,9 @@ module.exports = async (win, app) => {
   const shot = async name => fs.writeFileSync(path.join(OUT, name + '.png'), (await win.capturePage()).toPNG())
   const key = (keyCode) => { for (const type of ['keyDown', 'keyUp']) win.webContents.sendInputEvent({ type, keyCode }) }
 
+  // Page turns wait for animation frames, which Chromium stops while the window is covered:
+  // keep it in front for the run
+  win.show(); win.moveTop(); win.setAlwaysOnTop(true)
   await until(`return !!document.querySelector('#lib-open')`)
   // --- import three books
   const files = ['sample.epub', 'sample.pdf', 'sample.cbz'].map(f => path.join(BOOKS, f))
@@ -141,5 +144,62 @@ module.exports = async (win, app) => {
   check('restoring the safety copy works and keeps it', second.length === 2 && fs.existsSync(firstFile) && fs.statSync(firstFile).size === sizeBefore && ms2 >= 1800000,
     `files=${second.length} ms=${ms2} toast=${await js(`return [...document.querySelectorAll('.toast')].map(t => t.textContent).join(' | ')`)}`)
   await shot('library')
+
+  // --- no backup or restore while an unfinished restore waits for a restart
+  const journal = path.join(SB, 'Simply Reader', 'restore-journal.json')
+  fs.writeFileSync(journal, JSON.stringify({ started: Date.now(), keep: [] }))
+  const refused = await js(`try { await window.api.backup.create({}); return 'created' } catch (e) { return e.message }`)
+  fs.rmSync(journal)
+  check('backup refused while a restore is unfinished', /Restart Simply Reader/.test(refused), refused)
+
+  // --- books opened from two more launches at once (Explorer, several files) are all added
+  const extra = ['two-a.epub', 'two-b.epub'].map((n, i) => {
+    const f = path.join(BOOKS, n)
+    fs.writeFileSync(f, Buffer.concat([fs.readFileSync(path.join(BOOKS, 'sample.epub')), Buffer.from([i])])) // different bytes
+    return f
+  })
+  const { spawn } = require('child_process')
+  const env = { ...process.env, SIMPLY_READER_TEST_SCRIPT: '' }
+  const launches = extra.map(f => new Promise(r => spawn(process.execPath, [app.getAppPath(), f], { env, stdio: 'ignore' }).on('exit', r)))
+  await Promise.all(launches)
+  check('two launches at once: both books added', await until(`return document.querySelectorAll('#lib-grid .card').length === 5`, 20000),
+    `cards=${await js(`return document.querySelectorAll('#lib-grid .card').length`)}`)
+
+  // --- a fixed-layout EPUB: highlights are drawn, the selection pop-up sits at the text, and
+  // quick turns add up
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(BOOKS, 'fixed.epub')] })
+  await js(`document.querySelector('#lib-open').click()`)
+  await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
+  await sleep(2000)
+  const sel = await js(`
+    const v = document.querySelector('foliate-view')
+    const { doc } = v.renderer.getContents().find(c => c.doc?.getElementById('t')) // not the blank page beside the first
+    const p = doc.getElementById('t'), range = doc.createRange()
+    range.setStart(p.firstChild, 0); range.setEnd(p.firstChild, 12)
+    doc.getSelection().removeAllRanges(); doc.getSelection().addRange(range)
+    doc.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+    await new Promise(r => setTimeout(r, 300))
+    const f = doc.defaultView.frameElement.getBoundingClientRect(), k = f.width / doc.defaultView.frameElement.offsetWidth
+    const rr = range.getBoundingClientRect(), pop = document.querySelector('#sel-pop')
+    const pr = pop.getBoundingClientRect()
+    const want = f.left + (rr.left + rr.width / 2) * k
+    document.querySelector('#sel-pop .hl-color[data-color="yellow"]').click()
+    await new Promise(r => setTimeout(r, 500))
+    const svg = [...doc.documentElement.children].find(e => e.localName === 'svg')
+    return { k, shown: !pop.hidden || pr.width > 0, off: Math.round(pr.left + pr.width / 2 - want), drawn: svg?.childElementCount ?? 0 }`)
+  check('fixed-layout page is scaled (test is meaningful)', sel.k < 0.9, `k=${sel.k.toFixed(2)}`)
+  check('selection pop-up centred on the text', Math.abs(sel.off) < 30, `off by ${sel.off}px`)
+  check('fixed-layout highlight drawn', sel.drawn > 0, `svg children=${sel.drawn}`)
+  await shot('fixed-layout')
+  const idx = () => js(`return document.querySelector('foliate-view').renderer.index`)
+  const start = await idx()
+  await js(`const v = document.querySelector('foliate-view'); v.next(); v.prev()`)
+  await sleep(1500)
+  const back = await idx()
+  await js(`const v = document.querySelector('foliate-view'); v.next(); v.next()`)
+  await sleep(1500)
+  const twoOn = await idx()
+  check('quick next+prev stays, next+next moves two spreads', back === start && twoOn > start + 2, `start=${start} back=${back} twoOn=${twoOn}`)
+
   check('no renderer errors', errors.length === 0, errors.slice(0, 5).join(' || '))
 }

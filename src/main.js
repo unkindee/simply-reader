@@ -6,7 +6,7 @@ const crypto = require('node:crypto')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const files = require('./files')
 // library rules shared with the Android version
-const { LIBRARY_FIELDS, cleanGoals, applyStatsAdd, portableName, numbered, isPlainName, ymd, ymdhm,
+const { LIBRARY_FIELDS, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo } = require('./shared/rules.mjs')
 
 const SUPPORTED = ['.epub', '.mobi', '.azw3', '.azw', '.kf8', '.prc', '.fb2', '.fbz', '.cbz', '.pdf']
@@ -68,7 +68,16 @@ protocol.registerSchemesAsPrivileged([{
 
 // ---------- persistence ----------
 const readJSON = async (file, fallback) => {
-  try { return JSON.parse(await fs.readFile(file, 'utf8')) } catch { return fallback }
+  let text
+  try { text = await fs.readFile(file, 'utf8') } catch { return fallback }
+  try { return JSON.parse(text) } catch (e) {
+    // A damaged file (cut short by a power loss, say) is about to be written over with what's
+    // left: keep it, so the reading positions, highlights and notes in it can still be recovered.
+    const kept = `${file}.damaged-${Date.now()}`
+    await fs.copyFile(file, kept).catch(() => {})
+    console.error(`${path.basename(file)} couldn't be read (${e.message}); kept as ${kept}`)
+    return fallback
+  }
 }
 const writers = new Map() // file -> { running, next, data }
 const writeJSON = (file, data) => {
@@ -81,12 +90,21 @@ const writeJSON = (file, data) => {
   w.next ??= w.running.catch(() => {}).then(async () => {
     w.next = null
     const tmp = file + '.tmp'
-    await fs.writeFile(tmp, JSON.stringify(w.data))
+    // flushed before the rename, so a power loss can't leave a renamed but empty file
+    await fs.writeFile(tmp, JSON.stringify(w.data), { flush: true })
     await files.rename(tmp, file)
   })
   return (w.running = w.next)
 }
 const logWriteError = file => e => console.error('write failed', file, e)
+// IPC calls that save something; quitting waits for them (see 'will-quit')
+const inflight = new Set()
+const tracked = fn => (...args) => {
+  const p = Promise.resolve().then(() => fn(...args))
+  inflight.add(p)
+  p.then(() => inflight.delete(p), () => inflight.delete(p))
+  return p
+}
 const saveJSON = (file, data) => writeJSON(file, data).catch(logWriteError(file))
 
 // everything that reads the data folder waits for this first (see finishInterruptedRestore)
@@ -229,6 +247,8 @@ async function migrateToStoredBooks() {
 // ---------- window ----------
 let win = null
 let pendingOpen = [] // files passed on the command line before the window is ready
+let rendererListening = false // the page has asked for pendingOpen, so it hears 'open-files'
+let incoming = [], incomingTimer = null
 
 // files given on the command line. Linux file managers pass file:// URIs (the .desktop
 // entry's %U); Windows passes plain paths.
@@ -298,6 +318,8 @@ const createWindow = async () => {
     }
   })
 
+  // a reload (after a restore) starts a page that isn't listening for 'open-files' yet
+  win.webContents.on('did-start-loading', () => { rendererListening = false })
   win.loadURL('app://reader/src/renderer/index.html')
 
   // development-only: run an external test driver script (never active in packaged builds)
@@ -318,8 +340,20 @@ if (!app.requestSingleInstanceLock()) {
     if (win) {
       if (win.isMinimized()) win.restore()
       win.focus()
-      if (files.length) win.webContents.send('open-files', files)
     }
+    if (!files.length) return
+    // Until the page has started listening (the window is still being made, or reloading),
+    // the files wait with those from the command line. Several books opened from Explorer
+    // at once arrive as one launch each: they're sent together, so they're all added.
+    if (!rendererListening) { pendingOpen.push(...files); return }
+    incoming.push(...files)
+    clearTimeout(incomingTimer)
+    incomingTimer = setTimeout(() => {
+      const batch = incoming
+      incoming = []
+      if (rendererListening && win && !win.isDestroyed()) win.webContents.send('open-files', batch)
+      else pendingOpen.push(...batch)
+    }, 300)
   })
 
   app.whenReady().then(async () => {
@@ -361,6 +395,21 @@ if (!app.requestSingleInstanceLock()) {
   })
 
   app.on('window-all-closed', () => app.quit())
+  // app.quit() doesn't wait for saves still running: the reading position sent as the window
+  // closed, the window's size. Finish them first (at most a few seconds).
+  let savedBeforeQuit = false
+  app.on('will-quit', e => {
+    if (savedBeforeQuit) return
+    savedBeforeQuit = true
+    e.preventDefault()
+    const pause = ms => new Promise(r => setTimeout(r, ms))
+    const settle = async () => {
+      await pause(100) // messages sent while the window closed reach their handlers
+      await Promise.allSettled([...inflight])
+      await Promise.allSettled([...writers.values()].map(w => w.running))
+    }
+    Promise.race([settle(), pause(5000)]).finally(() => app.quit())
+  })
 }
 
 // ---------- IPC ----------
@@ -371,6 +420,7 @@ const assertBookPath = p => {
 }
 
 ipcMain.handle('get-pending-files', () => {
+  rendererListening = true
   const files = pendingOpen
   pendingOpen = []
   return files
@@ -434,7 +484,7 @@ ipcMain.handle('library-get', async () => {
   return library
 })
 
-ipcMain.handle('library-upsert', async (_e, p, data) => {
+ipcMain.handle('library-upsert', tracked(async (_e, p, data) => {
   const file = assertBookPath(p)
   await loadLibrary()
   const id = bookId(file)
@@ -445,7 +495,10 @@ ipcMain.handle('library-upsert', async (_e, p, data) => {
   // a new cover arrives as a JPEG data URL: store it as a file, keep only its URL
   if (typeof data.cover === 'string' && data.cover.startsWith('data:image/jpeg;base64,')) {
     await fs.mkdir(COVERS_DIR, { recursive: true })
-    await fs.writeFile(path.join(COVERS_DIR, id + '.jpg'), Buffer.from(data.cover.slice(data.cover.indexOf(',') + 1), 'base64'))
+    // temp file + rename: a backup reading the old cover meanwhile still gets a whole file
+    const coverFile = path.join(COVERS_DIR, id + '.jpg')
+    await fs.writeFile(coverFile + '.tmp', Buffer.from(data.cover.slice(data.cover.indexOf(',') + 1), 'base64'))
+    await files.rename(coverFile + '.tmp', coverFile)
     data = { ...data, cover: `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}` }
   }
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = data[k]
@@ -453,9 +506,9 @@ ipcMain.handle('library-upsert', async (_e, p, data) => {
   library.books[id] = prev
   await saveLibrary().catch(logWriteError(LIBRARY_FILE))
   return prev
-})
+}))
 
-ipcMain.handle('library-remove', async (_e, id) => {
+ipcMain.handle('library-remove', tracked(async (_e, id) => {
   await loadLibrary()
   const removed = library.books[id]
   delete library.books[id]
@@ -464,11 +517,15 @@ ipcMain.handle('library-remove', async (_e, id) => {
     if (removed) library.books[id] = removed
     throw e
   }
-  // the stored copy belongs to the library: delete it with the entry (never the user's original)
-  if (removed?.path && isStored(removed.path) && !Object.values(library.books).some(b => b.path === removed.path))
-    await fs.rm(removed.path, { force: true })
-  if (/^[0-9a-f]{16}$/.test(id)) await fs.rm(path.join(COVERS_DIR, id + '.jpg'), { force: true })
-})
+  // The stored copy belongs to the library: delete it with the entry (never the user's original).
+  // A backup running now may be reading it, so the files go once it's done; by then a restore
+  // may have put another book at that path, so it's checked again then.
+  exclusive(async () => {
+    if (removed?.path && isStored(removed.path) && !Object.values(library.books).some(b => b.path === removed.path))
+      await fs.rm(removed.path, { force: true })
+    if (/^[0-9a-f]{16}$/.test(id) && !library.books[id]) await fs.rm(path.join(COVERS_DIR, id + '.jpg'), { force: true })
+  }).catch(e => console.error('remove: could not delete the files', e))
+}))
 
 // ---------- dictionary / Wikipedia look-up, book details search ----------
 // Done here rather than in the window, whose content policy blocks all network access. Only
@@ -512,12 +569,12 @@ const loadStats = () => (statsLoad ??= ready().then(() => readJSON(STATS_FILE, {
   stats = { days: {}, books: {}, ...s }
 })).then(() => stats) // the live object (a restore replaces it)
 ipcMain.handle('stats-get', () => loadStats())
-ipcMain.handle('stats-add', async (_e, add) => {
+ipcMain.handle('stats-add', tracked(async (_e, add) => {
   await loadStats()
   if (!applyStatsAdd(stats, add)) return stats // clamped: at most 6 hours and 10,000 pages a call
   await saveJSON(STATS_FILE, stats)
   return stats
-})
+}))
 
 // ---------- backup & restore ----------
 // A backup is one .zip: manifest.json, library.json, stats.json, settings.json (reading
@@ -541,7 +598,14 @@ const exclusive = job => {
   return run
 }
 
+// A restore that couldn't finish or undo its swap is completed at the next start; until then
+// the library's original books are only in REPLACED_DIR, which a new restore would delete.
+async function assertNoUnfinishedRestore() {
+  if (await exists(RESTORE_JOURNAL)) throw new Error('Restart Simply Reader to finish the last restore first.')
+}
+
 async function createBackup(dest) {
+  await assertNoUnfinishedRestore()
   await Promise.all([loadLibrary(), loadStats(), loadSettings()])
   const lib = JSON.parse(JSON.stringify(library)) // a snapshot: saves may continue meanwhile
   const manifest = { app: 'Simply Reader', format: 1, created: Date.now(), books: {} }
@@ -615,7 +679,9 @@ async function stageRestore(bk) {
     if (isPlainName(zipName) && isSupported(zipName) && bk.zip.has('books/' + zipName)) {
       // books live in this computer's library folder, under a name every system accepts
       // (a backup made elsewhere, or by hand, may use names this system doesn't)
-      const safe = portableName(zipName)
+      // Linux allows 255 bytes per name (a long Cyrillic title from Windows can be more);
+      // Windows names stay as they are
+      const safe = ON_WINDOWS ? portableName(zipName) : fitName(portableName(zipName))
       let fileName = safe
       for (let n = 2; staged.has(fileName.toLowerCase()); n++) fileName = numbered(safe, n)
       p = path.join(BOOKS_DIR, fileName)
@@ -716,6 +782,7 @@ async function unusedPath(dir, name) {
 
 // replace the library with a backup; what was there is saved to BACKUPS_DIR first
 async function restoreBackup(file) {
+  await assertNoUnfinishedRestore()
   const bk = await openBackup(file)
   await Promise.all([loadLibrary(), loadStats(), loadSettings()])
   let safety = null, next
@@ -849,20 +916,20 @@ ipcMain.handle('store-books', (_e, paths) => Promise.all((Array.isArray(paths) ?
 ipcMain.handle('book-id', (_e, p) => bookId(assertBookPath(p)))
 
 ipcMain.handle('settings-get', async () => (await loadSettings()).reader ?? {})
-ipcMain.handle('settings-set', async (_e, reader) => {
+ipcMain.handle('settings-set', tracked(async (_e, reader) => {
   await loadSettings()
   settings.reader = reader
   await saveJSON(SETTINGS_FILE, settings)
-})
+}))
 
 // reading goals: minutes a day and books a year (null = no goal)
 ipcMain.handle('goals-get', async () => cleanGoals((await loadSettings()).goals))
-ipcMain.handle('goals-set', async (_e, goals) => {
+ipcMain.handle('goals-set', tracked(async (_e, goals) => {
   await loadSettings()
   settings.goals = cleanGoals(goals)
   await saveJSON(SETTINGS_FILE, settings)
   return settings.goals
-})
+}))
 
 ipcMain.handle('show-in-folder', (_e, p) => shell.showItemInFolder(assertBookPath(p)))
 // export notes: the user picks where the text file goes

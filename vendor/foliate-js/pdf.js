@@ -119,7 +119,10 @@ const renderPage = async (page, getImageBlob, onRendered) => {
         canvas.height = viewport.height
         canvas.width = viewport.width
         const canvasContext = canvas.getContext('2d')
-        await page.render({ canvasContext, viewport }).promise
+        // (Simply Reader patch) 'print': pdf.js then draws without requestAnimationFrame, which
+        // Chromium stops while the window is hidden or covered, so an import (a cover for each
+        // PDF) would wait until the window was seen again
+        await page.render({ canvasContext, viewport, intent: 'print' }).promise
         return new Promise(resolve => canvas.toBlob(resolve))
     }
     const src = URL.createObjectURL(new Blob([`

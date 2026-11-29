@@ -70,7 +70,10 @@ public class SimplyReaderPlugin extends Plugin {
     @Override
     public void load() {
         Intent intent = getActivity().getIntent();
-        if (intent != null) handleIncoming(intent);
+        // Started again from Recents (after Back, or after Android ended the app), the activity
+        // gets the intent that first started it: an "Open with" book would be imported and
+        // opened again, over whatever was being read. setAction() below doesn't survive that.
+        if (intent != null && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) handleIncoming(intent);
     }
 
     @Override

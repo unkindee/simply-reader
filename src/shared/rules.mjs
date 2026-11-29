@@ -51,6 +51,21 @@ export const portableName = name => {
   return stem + ext
 }
 export const numbered = (name, n) => { const ext = extname(name); return `${name.slice(0, name.length - ext.length)} (${n})${ext}` }
+// Android and Linux allow 255 bytes per file name, and a long Cyrillic or Chinese title is
+// more than that well before 255 characters. Shortened by UTF-8 bytes on whole characters,
+// keeping the extension, with room for " (2)" and ".part".
+export function fitName(name, maxBytes = 200) {
+  const enc = new TextEncoder()
+  if (enc.encode(name).length <= maxBytes) return name
+  const ext = extname(name)
+  let budget = maxBytes - enc.encode(ext).length, stem = ''
+  for (const ch of name.slice(0, name.length - ext.length)) { // by code point: an emoji stays whole
+    budget -= enc.encode(ch).length
+    if (budget < 0) break
+    stem += ch
+  }
+  return (stem.trim() || 'Book') + ext
+}
 // a backup's book entry is one plain file name, never a path
 export const isPlainName = n => typeof n === 'string' && n !== '' && n !== '.' && n !== '..' && !/[/\\\x00]/.test(n)
 

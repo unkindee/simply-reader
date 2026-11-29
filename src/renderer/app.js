@@ -2691,9 +2691,19 @@ function hookBookImages(doc) {
 }
 
 // ----- per-section document hooks
+// Where a book page (an iframe) sits in the window, and its scale: comic and fixed-layout EPUB
+// pages are drawn with a CSS scale(), so a point inside one is at off.x + x * off.k.
 function frameOffset(doc) {
-  const r = doc.defaultView?.frameElement?.getBoundingClientRect()
-  return r ? { x: r.left, y: r.top } : { x: 0, y: 0 }
+  const f = doc.defaultView?.frameElement
+  if (!f) return { x: 0, y: 0, k: 1 }
+  const r = f.getBoundingClientRect()
+  return { x: r.left, y: r.top, k: f.offsetWidth ? r.width / f.offsetWidth : 1 }
+}
+// a rect inside a book page, in window coordinates
+function rectInWindow(doc, rect) {
+  const o = frameOffset(doc)
+  return { left: o.x + rect.left * o.k, right: o.x + rect.right * o.k, top: o.y + rect.top * o.k, bottom: o.y + rect.bottom * o.k,
+    width: rect.width * o.k, height: rect.height * o.k }
 }
 
 function onDocLoad({ detail: { doc, index } }) {
@@ -2711,13 +2721,13 @@ function onDocLoad({ detail: { doc, index } }) {
     hideSelPop(); closeFootnote(); hideLookup(); hideGoto()
     // a tap near the sides turns the page (handleDocClick): its picture can be taken already
     if (!suppressClick && e.button === 0 && S.flow === 'paginated') {
-      const r = view.getBoundingClientRect(), rel = (frameOffset(doc).x + e.clientX - r.left) / r.width
+      const o = frameOffset(doc), r = view.getBoundingClientRect(), rel = (o.x + e.clientX * o.k - r.left) / r.width
       if (rel < 0.22 || rel > 0.78) captureEarly()
     }
   })
   doc.addEventListener('mousemove', e => {
     if (!$('#reader').classList.contains('immersive')) return
-    const y = frameOffset(doc).y + e.clientY
+    const o = frameOffset(doc), y = o.y + e.clientY * o.k
     revealBars(y < 70 || y > innerHeight - 70)
   })
   doc.addEventListener('dragover', e => e.preventDefault())
@@ -2737,7 +2747,7 @@ function handleDocClick(e, doc) {
   setTimeout(() => {
     if (annotationClicked) { annotationClicked = false; return }
     if (suppressClick || anyOverlayOpen()) { suppressClick = false; hidePopovers(); closePanels(); return }
-    const x = frameOffset(doc).x + e.clientX
+    const o = frameOffset(doc), x = o.x + e.clientX * o.k
     const r = view.getBoundingClientRect()
     const rel = (x - r.left) / r.width
     if (S.flow === 'paginated' && rel < 0.22) turnPage('left')
@@ -3209,11 +3219,11 @@ function showSelPop(rect, doc, mode, activeColor, note) {
   preview.textContent = note ?? ''
   pop.classList.toggle('has-note', !!note)
   pop.hidden = false
-  const off = frameOffset(doc)
+  const at = rectInWindow(doc, rect)
   const { width, height } = pop.getBoundingClientRect()
-  let left = off.x + rect.left + rect.width / 2 - width / 2
-  let top = off.y + rect.top - height - 10
-  if (top < 60) top = off.y + rect.bottom + 10
+  let left = at.left + at.width / 2 - width / 2
+  let top = at.top - height - 10
+  if (top < 60) top = at.bottom + 10
   left = Math.max(8, Math.min(left, innerWidth - width - 8))
   top = Math.max(8, Math.min(top, innerHeight - height - 8))
   pop.style.left = left + 'px'
@@ -3291,7 +3301,7 @@ async function removeHighlight(a) {
   renderHighlights(); persistNotes()
 }
 
-// ----- drawing highlights: reflowable pages use the engine's layer; PDF pages use ours
+// ----- drawing highlights: reflowable pages use the engine's layer; fixed-layout pages use ours
 async function paintHighlight(a) {
   await view.addAnnotation(a)
   if (view?.isFixedLayout) for (const layer of liveFxlLayers()) if (layer.index === a.index) drawOnFxl(layer, a)
@@ -3301,17 +3311,22 @@ async function eraseHighlight(a) {
   if (view?.isFixedLayout) for (const layer of liveFxlLayers()) layer.overlayer.remove(a.value)
 }
 
-// PDF pages render text as a pdf.js text layer inside a document that is scaled by
-// 1/devicePixelRatio, and the engine has no highlight layer for them. Draw our own,
-// and redraw whenever pdf.js rebuilds the text layer (zoom, resize).
+// The engine has no highlight layer for fixed-layout pages, so we draw our own. PDF pages render
+// text as a pdf.js text layer inside a document that is scaled by 1/devicePixelRatio: redraw
+// whenever pdf.js rebuilds it (zoom, resize). Fixed-layout EPUB pages are their own text.
 let fxlLayers = []
 const liveFxlLayers = () => (fxlLayers = fxlLayers.filter(l => l.doc.defaultView))
 function attachFxlLayer(doc, index) {
   const textLayer = doc.querySelector('.textLayer')
-  if (!textLayer) return // comics: images only
+  if (!textLayer && !doc.body?.textContent.trim()) return // comics: images only
   const overlayer = new Overlayer()
   Object.assign(overlayer.element.style, { overflow: 'visible', zIndex: '3' })
-  doc.body.append(overlayer.element)
+  if (textLayer) doc.body.append(overlayer.element)
+  else {
+    // selection rects are relative to the page's viewport, whatever the book does with its body
+    overlayer.element.style.position = 'fixed'
+    doc.documentElement.append(overlayer.element)
+  }
   const layer = { doc, index, overlayer }
   liveFxlLayers() // pages that were let go: otherwise every page turned stays referenced here
   fxlLayers.push(layer)
@@ -3321,7 +3336,7 @@ function attachFxlLayer(doc, index) {
     // pdf.js rebuilds the text layer in several steps; draw once it has settled
     timer = setTimeout(() => { for (const a of annotations) if (a.index === index) drawOnFxl(layer, a) }, 150)
   }
-  new MutationObserver(redraw).observe(textLayer, { childList: true })
+  if (textLayer) new MutationObserver(redraw).observe(textLayer, { childList: true })
   redraw()
   doc.addEventListener('click', e => {
     const [value, range] = overlayer.hitTest(e)
@@ -3412,10 +3427,10 @@ function openNoteEditor(st) {
   let left = (innerWidth - width) / 2, top = (innerHeight - height) / 2
   const rect = st.mode === 'new' ? st.range?.getBoundingClientRect() : st.rect
   if (rect && st.doc && rect.width) {
-    const off = frameOffset(st.doc)
-    left = off.x + rect.left + rect.width / 2 - width / 2
-    top = off.y + rect.bottom + 12
-    if (top + height > innerHeight - 8) top = off.y + rect.top - height - 12
+    const at = rectInWindow(st.doc, rect)
+    left = at.left + at.width / 2 - width / 2
+    top = at.bottom + 12
+    if (top + height > innerHeight - 8) top = at.top - height - 12
   }
   ed.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + 'px'
   ed.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px'
@@ -3644,8 +3659,7 @@ document.addEventListener('pointerdown', e => {
 // ----- pop-up placement
 // rect is relative to the book page `doc` (an iframe): place the pop-up below it, or above
 function placePopover(pop, rect, doc) {
-  const off = doc ? frameOffset(doc) : { x: 0, y: 0 }
-  const r = { left: off.x + rect.left, right: off.x + rect.right, top: off.y + rect.top, bottom: off.y + rect.bottom }
+  const r = doc ? rectInWindow(doc, rect) : rect
   const { width, height } = pop.getBoundingClientRect()
   let top = r.bottom + 10
   if (top + height > innerHeight - 8 && r.top - height - 10 >= 8) top = r.top - height - 10

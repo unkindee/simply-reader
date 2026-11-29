@@ -46,6 +46,27 @@ final class BookImport {
     }
 
     /** the same rules as portableName() in src/shared/rules.mjs, so backups restore anywhere */
+    // Android allows 255 bytes per file name, and a long Cyrillic or Chinese title is more than
+    // that well before 255 characters: shortened by UTF-8 bytes on whole characters (an emoji
+    // stays whole), keeping the extension, with room for " (2)" and ".part". As fitName in rules.mjs.
+    static String fitName(String name, int maxBytes) {
+        if (name.getBytes(StandardCharsets.UTF_8).length <= maxBytes) return name;
+        int dot = name.lastIndexOf('.');
+        String e = dot <= 0 ? "" : name.substring(dot);
+        String stem = name.substring(0, name.length() - e.length());
+        int budget = maxBytes - e.getBytes(StandardCharsets.UTF_8).length;
+        StringBuilder out = new StringBuilder();
+        for (int i = 0; i < stem.length(); ) {
+            int cp = stem.codePointAt(i);
+            budget -= new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8).length;
+            if (budget < 0) break;
+            out.appendCodePoint(cp);
+            i += Character.charCount(cp);
+        }
+        String kept = out.toString().trim();
+        return (kept.isEmpty() ? "Book" : kept) + e;
+    }
+
     static String portableName(String name) {
         int i = name.lastIndexOf('.');
         String ext = i <= 0 ? "" : name.substring(i);
@@ -77,10 +98,6 @@ final class BookImport {
         if (name == null || name.trim().isEmpty()) name = "Book";
         name = name.trim();
         name = name.substring(name.lastIndexOf('/') + 1);
-        if (name.length() > 150) {
-            String e = ext(name);
-            name = name.substring(0, 150 - e.length()) + e;
-        }
         r.name = name;
 
         File dir = new File(ctx.getFilesDir(), "books");
@@ -118,7 +135,7 @@ final class BookImport {
                 if (sniffed == null) throw new IOException("Not a supported e-book (EPUB, MOBI, AZW3, PDF, FB2, CBZ)");
                 name = name + sniffed;
             }
-            name = portableName(name);
+            name = fitName(portableName(name), 200);
             String hash = hex(sha.digest());
             synchronized (LOCK) {
                 r.ref = "sr-book:" + place(dir, part, name, hash);

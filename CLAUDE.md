@@ -59,7 +59,8 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
   - All of them use the User-Agent `SimplyReader/1.0 (desktop e-book reader; Electron)`. Never put the user's email or other personal data in requests.
 - **Path checks:** `assertBookPath()` guards every IPC that takes a book path: it rejects unsupported extensions and resolves the path. The `app://` handler serves only files inside `APP_ROOT` (checked with `path.relative`, not a string prefix).
 - **Permissions:** the session refuses every browser permission except `clipboard-sanitized-write` (Copy in the selection pop-up). Add a permission to `ALLOWED_PERMISSIONS` only if a feature needs it.
-- **Single instance:** a second launch sends `open-files` to the existing window. Files passed on the command line at start are read by the renderer through `get-pending-files`.
+- **Single instance:** a second launch sends `open-files` to the existing window. Files passed on the command line at start are read by the renderer through `get-pending-files`; files from launches that arrive before the page has asked for them (the window is still being made, or reloading after a restore) join them. Launches within 300 ms are sent together, so several books opened from Explorer at once (one launch each) are all added.
+- **Quitting** waits up to 5 s for saves still running (`will-quit`): the write handlers are wrapped in `tracked()`, and every `writeJSON` chain is awaited, so the position sent as the window closes reaches the disk.
 
 ## IPC surface (`window.api`)
 
@@ -69,7 +70,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `readBook(path)` | `read-book` | Returns `{ name, data }`. The renderer wraps it in a `File` and calls foliate's `makeBook` |
 | `storeBooks(paths)` | `store-books` | Copies each book into `books/` and returns the stored paths. A byte-identical existing copy is reused; a different file with the same name becomes `name (2).epub`. Copies go through a `.part` temp file and are queued per name |
 | `bookId(path)` | `book-id` | See [Ids](#ids) |
-| `library.get / upsert(path, data) / remove(id)` | `library-*` | `upsert` only copies **allowed fields** (list in main.js) and won't create an entry for a file that doesn't exist; a JPEG data-URL `cover` is written to `covers/<id>.jpg` and replaced by its `app://` URL. `remove` deletes the stored copy (only if it's inside `books/`) and the cover file, but only after `library.json` was saved (otherwise it rejects and keeps both) |
+| `library.get / upsert(path, data) / remove(id)` | `library-*` | `upsert` only copies **allowed fields** (list in main.js) and won't create an entry for a file that doesn't exist; a JPEG data-URL `cover` is written to `covers/<id>.jpg` and replaced by its `app://` URL. `remove` deletes the stored copy (only if it's inside `books/`) and the cover file, but only after `library.json` was saved (otherwise it rejects and keeps both); the files go through `exclusive()`, so a backup reading them finishes first, and are checked again then (a restore may have put another book at that path). Covers are written to a temp file and renamed |
 | `settings.get / set` | `settings-*` | Reads and writes `settings.reader` (the renderer's default settings `G`) |
 | `goals.get / set` | `goals-*` | `{ dailyMinutes, yearBooks }`, integers or null, sanitized by `cleanGoals` |
 | `stats.get / add({ day, bookId, ms, pages })` | `stats-*` | `add` is clamped (≤ 6 h, ≤ 10,000 pages per call) |
@@ -86,7 +87,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 - **`settings.json`**: `{ reader: G, goals, backup: { auto, folder, lastAt, lastPath, lastAutoAt, lastError }, windowBounds, windowMaximized }`.
 - **`stats.json`**: `{ days: { 'YYYY-MM-DD': { ms, pages } }, books: { [id]: ms } }`.
 - **`books/`**: stored copies. **`covers/<id>.jpg`**: covers, up to 800 px wide. **`backups/`**: automatic "Before restore …zip" safety copies. **`restore-staging/`, `restore-replaced/`, `restore-journal.json`** exist only while a restore runs (see [Backup and restore](#backup-and-restore)).
-- **Writes:** `writeJSON(file, data)` serializes and coalesces writes per file (temp file + rename) and its promise rejects when the write fails. Use it where a failure must stop the operation (restore, remove); `saveJSON` only logs the failure, as most saves did before.
+- **Writes:** `writeJSON(file, data)` serializes and coalesces writes per file (temp file flushed to disk, then renamed) and its promise rejects when the write fails. A JSON file that can't be parsed is copied to `<name>.damaged-<time>` before anything writes over it. Use it where a failure must stop the operation (restore, remove); `saveJSON` only logs the failure, as most saves did before.
 - **Renderer `localStorage`** (per-machine view choices, also carried in backups as `prefs.json`): `libMode` (`covers|shelf|list`), `libFilter` (`all|reading|unread|finished|c:<collection>`), `sort`, `readingSpeed` (`{ size, ms }`). **`sessionStorage.restored`** holds the toast text shown after a restore reloads the window.
 
 ### Library entry fields
@@ -210,7 +211,7 @@ On Android the capture is native (`PixelCopy`, at CSS-pixel resolution, returned
 
 - **Zip layout:** `manifest.json` (`{ app: 'Simply Reader', format: 1, created, books: { [id]: zipFileName } }`), `library.json`, `stats.json`, `settings.json` (`{ reader, goals }`), `prefs.json` (renderer localStorage view prefs), `books/<file>`, `covers/<id>.jpg`.
 - **`createBackup(dest)`** snapshots the library. Books whose file is missing keep their entry without a file. Books are streamed into the zip, so there's no size limit.
-- **One job at a time:** `exclusive(job)` queues backups and restores (the weekly timer, "Back up now", "Restore"), so no job reads files another one is writing or deleting.
+- **One job at a time:** `exclusive(job)` queues backups and restores (the weekly timer, "Back up now", "Restore"), so no job reads files another one is writing or deleting. While `restore-journal.json` exists (a restore that couldn't finish or undo waits for a restart), backups and restores are refused: the original books are only in `restore-replaced/`.
 - **`restoreBackup(file)`:**
   1. Opens the zip by reading only its index (`openZip`), and reads the JSON files from it.
   2. Saves a safety backup to `backups/Before restore <date time>.zip`, but only if the current library has books. With an empty library the renderer also skips the confirmation. The header backup button is always visible and the empty-library screen has a "Restore a backup" button, so a fresh install can restore.
@@ -233,7 +234,7 @@ Windows is the main platform and its behaviour must not change: every Linux diff
   - Never change `appId`, `productName` or the top-level `fileAssociations` for Linux reasons: the Windows installer uses them (upgrade identity, exe name, registered file types). Linux-only settings go under `linux`, `deb`, `rpm` and `appImage`. `homepage` is deliberately unset (NSIS would add it to the uninstall entry); the Linux packages take the URL from the GitHub remote.
 - **Command-line files:** Linux file managers pass `file://` URIs (`Exec=… %U`); `argPath()` converts them and ignores other URIs.
 - **Case-sensitive paths:** ids don't lower-case paths on Linux (see [Ids](#ids)). Stored names stay unique ignoring case (`findStored`), so `Book.epub` and `book.epub` become `Book.epub` and `book (2).epub`.
-- **Backups across systems:** book names in a backup go through `portableName()` (characters Windows forbids become `_`, device names like `CON` get a `_` prefix), and restore applies it again to whatever a backup contains, so Linux backups restore on Windows and the other way round. Names that come from Windows never change.
+- **Backups across systems:** book names in a backup go through `portableName()` (characters Windows forbids become `_`, device names like `CON` get a `_` prefix), and restore applies it again to whatever a backup contains, so Linux backups restore on Windows and the other way round. Names that come from Windows never change. On Linux and Android, restored (and Android's imported) names are also shortened to 200 UTF-8 bytes with `fitName()` (a file name may have 255 bytes, which a long Cyrillic or Chinese title passes well before 255 characters); Windows names stay as they are.
 - **Fonts:** Windows keeps the list in index.html. On Linux, `listInstalledFonts()` lists the `FONT_CANDIDATES` that are installed (sample text measured against the generic families; look-alikes that measure the same, such as Liberation Serif standing in for Times New Roman, appear once). A saved font that isn't listed is added as "(not installed)" by `showFontChoice()`.
 - **Wording and keys:** the backup hint names Dropbox or Nextcloud instead of OneDrive; Ctrl+Q quits (`before-input-event` in main).
 - **Testing:** install the packages in Fedora and Ubuntu containers (Ubuntu 24.04 stands in for Mint 22, which has no ARM build) and run them under `Xvfb`, with `--no-sandbox` when running as root. Read the window through `--remote-debugging-port`: the packaged app ignores the `SIMPLY_READER_*` test variables.
@@ -257,10 +258,10 @@ Keep these when updating foliate-js. Each is marked `(Simply Reader patch)` wher
 
 1. `paginator.js` `setStylesImportant`: return early if the element is gone (a document torn down mid-render).
 2. `pdf.js` `createDocument` per page: a plain-text document from `getTextContent()`, so in-book search, word counts and language detection work for PDFs. Each page's text is kept, so searching again doesn't extract it again.
-3. `pdf.js` `renderPage` cover render: scale to about 800 px wide (capped at 4×) for sharp library covers.
+3. `pdf.js` `renderPage` cover render: scale to about 800 px wide (capped at 4×) for sharp library covers, drawn with `intent: 'print'` so pdf.js doesn't wait on `requestAnimationFrame` (stopped while the window is hidden or covered, which held up imports).
 4. `view.js` `makeZipLoader`: a file stored without compression (fonts and pictures often are) is returned as a slice of the book file instead of being copied through zip.js. It checks the local header's signature and falls back to zip.js for anything else.
 5. `pdf.js`: one `PDFWorker` is passed to every document (`pdfWorker()`; not `GlobalWorkerOptions.workerPort`, because a document destroys the worker it got from the global port, breaking any other open PDF). `render` resolves once the canvas is drawn (text and link layers follow) and never rejects, does nothing for a page already drawn at that scale, cancels an older render, clears the text and link layers before drawing them again, and caps the canvas at 2^24 pixels on Android and 2^25 elsewhere (bigger pages are stretched). `pdf.cleanup()` runs 30 s after the last render.
-6. `fixed-layout.js`: a spread is loaded into hidden frames (`#prepare`), drawn (`#draw`) and only then shown (`#show`), so the old pages stay until the new ones are ready, and `relocate` comes after. 600 ms after a turn the next spread is prepared the same way, which makes turning to it immediate. Only the spread shown and the next one are kept; `getContents()` returns the shown spread.
+6. `fixed-layout.js`: a spread is loaded into hidden frames (`#prepare`), drawn (`#draw`) and only then shown (`#show`), so the old pages stay until the new ones are ready, and `relocate` comes after. 600 ms after a turn the next spread is prepared the same way, which makes turning to it immediate. Only the spread shown and the next one are kept; `getContents()` returns the shown spread. `#target` is the spread a turn is loading: `next()`/`prev()` count from it, so quick turns add up instead of repeating or undoing each other, and going to the spread shown drops a turn still loading.
 
 ## Testing
 
@@ -274,7 +275,7 @@ Never test against the user's real library (`%APPDATA%\Simply Reader`) unless th
   - Replace native dialogs by assigning `dialog.showSaveDialog` / `dialog.showOpenDialog`.
   - Print lines with a prefix and grep for them.
 - Example (Git Bash): `SIMPLY_READER_APPDATA="$SB" SIMPLY_READER_TEST_SCRIPT="$SB/test.js" timeout 120 npx electron . 2>&1 | grep '^TEST'`.
-- **Smoke test:** `SIMPLY_READER_APPDATA="$SB" SIMPLY_READER_TEST_SCRIPT="$PWD/scripts/smoke-test.js" timeout 300 npx electron . 2>&1 | grep '^TEST'` makes synthetic books in the sandbox and checks import, opening and closing (including twice at once and during a page turn), backup and restore. Every line should be `TEST PASS`. Run it after changing the reader, library or backup code.
+- **Smoke test:** `SIMPLY_READER_APPDATA="$SB" SIMPLY_READER_TEST_SCRIPT="$PWD/scripts/smoke-test.js" timeout 300 npx electron . 2>&1 | grep '^TEST'` makes synthetic books in the sandbox and checks import, opening and closing (including twice at once and during a page turn), backup and restore, two launches at once, and a fixed-layout EPUB (highlights, pop-up placement on a scaled page, quick turns). It keeps its window in front: page turns need animation frames. Every line should be `TEST PASS`. Run it after changing the reader, library or backup code.
 - You can also run `npx electron . --remote-debugging-port=9339` and drive the page over CDP.
 - Module-scope `let`/`const` in app.js aren't on `window`. Reach state through the DOM, `window.api`, or the files on disk.
 - Always look at screenshots after UI changes (light and dark themes, narrow widths).
