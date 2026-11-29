@@ -531,11 +531,64 @@ ipcMain.handle('library-remove', tracked(async (_e, id) => {
 // Done here rather than in the window, whose content policy blocks all network access. Only
 // fixed hosts can be reached; the URLs and the result ranking are in src/shared/rules.mjs.
 const LOOKUP_UA = 'SimplyReader/1.0 (desktop e-book reader; Electron)'
+// As on Android (Net.java): redirects are followed by hand and every hop must stay on these hosts
+// (Open Library's covers are served from the Internet Archive); a stalled connection gives up after
+// 20 s, and a response is read only up to a size limit.
+const JSON_HOSTS = /^(en\.wiktionary\.org|[a-z]{2,3}\.wikipedia\.org|itunes\.apple\.com|openlibrary\.org)$/
+const IMAGE_HOSTS = /^(is\d+-ssl\.mzstatic\.com|covers\.openlibrary\.org|archive\.org|ia\d+\.us\.archive\.org)$/
+// net.request, not net.fetch: only it reports each redirect before following it
+function fetchAllowed(url, image) {
+  const hosts = image ? IMAGE_HOSTS : JSON_HOSTS
+  const max = image ? 20 * 1024 * 1024 : 5 * 1024 * 1024
+  const allowed = u => u.protocol === 'https:' && !u.port && hosts.test(u.hostname)
+  return new Promise((resolve, reject) => {
+    const start = new URL(String(url))
+    if (!allowed(start)) return reject(new Error('Host not allowed'))
+    const req = net.request({ url: start.href, redirect: 'manual' })
+    req.setHeader('User-Agent', LOOKUP_UA)
+    req.setHeader('Api-User-Agent', LOOKUP_UA)
+    req.setHeader('Accept', image ? 'image/*' : 'application/json')
+    let done = false
+    const fail = e => { if (done) return; done = true; clearTimeout(timer); req.abort(); reject(e) }
+    const timer = setTimeout(() => fail(new Error('The connection timed out')), 20000)
+    let hops = 0
+    req.on('redirect', (_status, _method, to) => {
+      let next
+      try { next = new URL(to) } catch { return fail(new Error('Redirect to a bad address')) }
+      if (++hops > 5) return fail(new Error('Too many redirects'))
+      if (!allowed(next)) return fail(new Error('Redirect to a host that isn’t allowed'))
+      req.followRedirect()
+    })
+    req.on('response', res => {
+      const header = name => [].concat(res.headers[name] ?? [])[0] ?? ''
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        done = true; clearTimeout(timer); req.abort()
+        return resolve({ status: res.statusCode })
+      }
+      if (Number(header('content-length')) > max) return fail(new Error('Response too large'))
+      const chunks = []
+      let total = 0
+      res.on('data', chunk => {
+        total += chunk.length
+        if (total > max) return fail(new Error('Response too large'))
+        chunks.push(chunk)
+      })
+      res.on('end', () => {
+        if (done) return
+        done = true; clearTimeout(timer)
+        resolve({ status: res.statusCode, type: header('content-type'), body: Buffer.concat(chunks) })
+      })
+      res.on('error', fail)
+    })
+    req.on('error', fail)
+    req.end()
+  })
+}
 async function fetchJSON(url) {
-  const res = await net.fetch(url, { headers: { 'Api-User-Agent': LOOKUP_UA, 'User-Agent': LOOKUP_UA, Accept: 'application/json' } })
-  if (res.status === 404) return null
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  return res.json()
+  const r = await fetchAllowed(url, false)
+  if (r.status === 404) return null
+  if (!r.body) throw new Error(`HTTP ${r.status}`)
+  return JSON.parse(r.body.toString('utf8'))
 }
 ipcMain.handle('lookup-definition', async (_e, word) => {
   word = lookupTerm(word)
@@ -552,13 +605,10 @@ ipcMain.handle('search-book-info', (_e, opts = {}) => searchBookInfo(opts, fetch
 // cover images for the results: only from the two services searched
 ipcMain.handle('fetch-cover-image', async (_e, url) => {
   if (!coverURLAllowed(url)) throw new Error('Image host not allowed')
-  const res = await net.fetch(new URL(String(url)).href, { headers: { 'User-Agent': LOOKUP_UA } })
-  if (!res.ok) return null
-  const type = res.headers.get('content-type') ?? ''
-  if (!type.startsWith('image/')) return null
-  const data = Buffer.from(await res.arrayBuffer())
-  if (data.length < 200 || data.length > 20 * 1024 * 1024) return null // empty placeholders / oversized
-  return { type, data }
+  const r = await fetchAllowed(url, true)
+  if (!r.body || !r.type.startsWith('image/')) return null
+  if (r.body.length < 200) return null // empty placeholders
+  return { type: r.type, data: r.body }
 })
 
 // ---------- reading statistics ----------
@@ -780,6 +830,20 @@ async function unusedPath(dir, name) {
   return p
 }
 
+// Each restore saves a whole copy of the library, books included: keep the newest few (Android
+// keeps 3). Only after a restore has succeeded, and never the file just restored from.
+const SAFETY_KEEP = 5
+async function pruneSafetyCopies(restoredFrom) {
+  const names = (await fs.readdir(BACKUPS_DIR).catch(() => [])).filter(n => /^Before restore .*\.zip$/.test(n))
+  const copies = await Promise.all(names.map(async name => {
+    const p = path.join(BACKUPS_DIR, name)
+    return { p, t: (await fs.stat(p).catch(() => null))?.mtimeMs ?? 0 }
+  }))
+  copies.sort((a, b) => b.t - a.t)
+  for (const { p } of copies.slice(SAFETY_KEEP))
+    if (pathKey(p) !== pathKey(restoredFrom)) await fs.rm(p, { force: true })
+}
+
 // replace the library with a backup; what was there is saved to BACKUPS_DIR first
 async function restoreBackup(file) {
   await assertNoUnfinishedRestore()
@@ -823,6 +887,7 @@ async function restoreBackup(file) {
   await fs.rm(RESTORE_JOURNAL, { force: true }).catch(e => console.error('restore: journal', e))
   // the replaced books and covers are in the safety copy
   await Promise.all([rmDir(STAGING_DIR), rmDir(REPLACED_DIR)]).catch(e => console.error('restore: cleanup', e))
+  await pruneSafetyCopies(file).catch(e => console.error('restore: could not remove old safety copies', e))
   return { books: Object.keys(next.library.books).length, prefs: bk.prefs, safety: safety?.path ?? null }
 }
 

@@ -1207,15 +1207,18 @@ async function setEditBusy(on) {
   $('#ed-cover').classList.toggle('busy', on)
   $('#ed-save').disabled = on
 }
-async function useCoverImage(blob) {
-  if (!edit || !blob) return
+// st: the dialog the picture was chosen in. A download can finish after that dialog was closed
+// and another book's opened: the picture then belongs to neither.
+async function useCoverImage(blob, st = edit) {
+  if (!st || st !== edit || !blob) return
   if (!/^image\//.test(blob.type || 'image/')) return toast('That file is not an image', 'error')
   setEditBusy(true)
   const url = await thumbFromBlob(blob)
+  if (st !== edit) return
   setEditBusy(false)
   if (!url) return toast('That image could not be read', 'error')
-  edit.cover = url
-  edit.coverCustom = true
+  st.cover = url
+  st.coverCustom = true
   showEditCover(url)
 }
 // the book's own title, author and cover, read from the file
@@ -1230,8 +1233,9 @@ async function loadOriginalDetails(b) {
 
 $('#ed-choose').onclick = async () => {
   try {
+    const st = edit
     const r = await api.chooseImage()
-    if (r) await useCoverImage(new Blob([r.data], { type: imageType(r.name) }))
+    if (r) await useCoverImage(new Blob([r.data], { type: imageType(r.name) }), st)
   } catch (e) { console.error(e); toast(e.message?.includes('too large') ? 'That image is too large' : 'That image could not be opened', 'error') }
 }
 const imageType = name => {
@@ -1262,7 +1266,7 @@ $('#ed-restore').onclick = async () => {
   }
 }
 $('#ed-cancel').onclick = () => $('#edit-dialog').close()
-$('#edit-dialog').addEventListener('close', () => { edit = null; resetSuggestions() })
+$('#edit-dialog').addEventListener('close', () => { edit = null; resetSuggestions(); setEditBusy(false) }) // a download may still be running
 
 $('#edit-form').addEventListener('submit', async e => {
   e.preventDefault()
@@ -1397,6 +1401,7 @@ function suggestionItem(r, gen) {
 
   const choose = async withText => {
     if (!edit) return
+    const st = edit
     $$('.eds-item.chosen').forEach(x => x.classList.remove('chosen'))
     item.classList.add('chosen')
     if (withText) {
@@ -1408,8 +1413,9 @@ function suggestionItem(r, gen) {
     try {
       // the large cover, or the thumbnail if the large one isn't available
       const blob = (await coverBlob(r.cover).catch(() => null)) ?? r.thumbBlob
+      if (st !== edit) return // the dialog was closed meanwhile
       setEditBusy(false)
-      if (blob) await useCoverImage(blob)
+      if (blob) await useCoverImage(blob, st)
       else toast('That cover could not be downloaded', 'error')
     } finally { setEditBusy(false) }
   }
@@ -1950,9 +1956,15 @@ async function backupBusy(text, job) {
 $('#lib-backup').onclick = openBackupDialog
 // empty library: "Restore a backup" goes straight to choosing the file
 $('[data-action="restore"]').onclick = async () => { await openBackupDialog(); $('#bk-restore').click() }
-$('#bk-close').onclick = () => $('#backup-dialog').close()
-$('#backup-dialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close() })
-$('#backup-dialog').addEventListener('keydown', e => e.stopPropagation())
+// While a backup or restore runs the dialog stays open, so its result or error is seen
+const backupBusyNow = () => $('#backup-dialog').classList.contains('busy')
+$('#bk-close').onclick = () => { if (!backupBusyNow()) $('#backup-dialog').close() }
+$('#backup-dialog').addEventListener('click', e => { if (e.target === e.currentTarget && !backupBusyNow()) e.currentTarget.close() })
+$('#backup-dialog').addEventListener('cancel', e => { if (backupBusyNow()) e.preventDefault() })
+$('#backup-dialog').addEventListener('keydown', e => {
+  e.stopPropagation()
+  if (e.key === 'Escape' && backupBusyNow()) e.preventDefault()
+})
 
 $('#bk-create').onclick = () => backupBusy('Saving the backup…', async () => {
   await flushPosition()
@@ -3508,8 +3520,15 @@ async function exportNotes() {
     if (a.note) lines.push(a.note, '')
     lines.push('---', '')
   }
-  const saved = await api.saveText(`${current.title} - notes.md`, lines.join('\n'))
-  if (saved) toast('Notes exported', '', 2000)
+  // the name is cut to 150 characters when it's saved: shorten the title, not the ".md"
+  const title = [...current.title].slice(0, 100).join('').trim()
+  try {
+    const saved = await api.saveText(`${title} - notes.md`, lines.join('\n'))
+    if (saved) toast('Notes exported', '', 2000)
+  } catch (e) {
+    console.error(e)
+    toast(`Couldn’t save the notes: ${e.message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')}`, 'error', 6000)
+  }
 }
 
 // ----- search
@@ -3913,11 +3932,11 @@ async function goToPage(value) {
   if (info.kind === 'print') {
     const item = view.book.pageList.find(p => String(p.label).trim().toLowerCase() === value.trim().toLowerCase())
     if (!item) return toast(`There is no page “${value}” in this book`, 'error')
-    return jumpWithHistory(() => view.goTo(item.href), from)
+    return jumpWithHistory(() => view.renderer.goTo(view.resolveNavigation(item.href)), from)
   }
   const n = Math.round(+value)
   if (!Number.isFinite(n) || n < 1 || n > info.total) return toast(`Enter a page from 1 to ${info.total}`, 'error')
-  if (info.kind === 'sections') return jumpWithHistory(() => view.goTo(n - 1), from)
+  if (info.kind === 'sections') return jumpWithHistory(() => view.renderer.goTo(view.resolveNavigation(n - 1)), from)
   // page n lies in the last section starting before it; within that section, find the spread
   const perSpread = view.renderer.feet?.length || 1
   let i = 0
@@ -3926,7 +3945,9 @@ async function goToPage(value) {
   const spread = Math.min(Math.floor((n - pager.starts[i] - 1) / perSpread), spreads - 1)
   await jumpWithHistory(() => view.renderer.goTo({ index: i, anchor: spreads > 1 ? spread / (spreads - 1) : 0 }), from)
 }
-// remember where the reader was, so "Back to where you were" / Alt+Left returns there
+// remember where the reader was, so "Back to where you were" / Alt+Left returns there. The jump
+// itself goes through the renderer: view.goTo() would add its own history entry, and Back would
+// then land on the page just jumped to
 async function jumpWithHistory(go, from) {
   hideGoto()
   await go()

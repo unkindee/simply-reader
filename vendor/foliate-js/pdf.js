@@ -68,12 +68,23 @@ const render = (page, doc, zoom, onRendered) => {
     return job.drawn
 }
 
+// (Simply Reader patch) each layer is drawn into a detached element and swapped in only if this
+// render is still the latest: two quick zooms could otherwise both write into the page's layer
+// (doubled text when copying, doubled links)
+const swapIn = (layer, fresh) => {
+    // what pdf.js sets on the layer itself: its size, and the page's rotation
+    layer.style.cssText = fresh.style.cssText
+    const rotation = fresh.getAttribute('data-main-rotation')
+    if (rotation != null) layer.setAttribute('data-main-rotation', rotation)
+    layer.replaceChildren(...fresh.childNodes)
+}
 const renderLayers = async (page, doc, viewport, job) => {
     const container = doc.querySelector('.textLayer')
-    container.replaceChildren() // a new scale replaces the layer (it used to be added again)
+    const text = doc.createElement('div')
+    text.className = 'textLayer'
     const textLayer = new pdfjsLib.TextLayer({
         textContentSource: await page.streamTextContent(),
-        container, viewport,
+        container: text, viewport,
     })
     await textLayer.render()
     if (doc.srRender !== job) return
@@ -94,20 +105,25 @@ const renderLayers = async (page, doc, viewport, job) => {
     // https://github.com/mozilla/pdf.js/blob/642b9a5ae67ef642b9a8808fd9efd447e8c350e2/web/text_layer_builder.js#L105-L107
     const endOfContent = document.createElement('div')
     endOfContent.className = 'endOfContent'
-    container.append(endOfContent)
+    text.append(endOfContent)
+    swapIn(container, text)
     // TODO: this only works in Firefox; see https://github.com/mozilla/pdf.js/pull/17923
     container.onpointerdown = () => container.classList.add('selecting')
     container.onpointerup = () => container.classList.remove('selecting')
 
     const div = doc.querySelector('.annotationLayer')
-    div.replaceChildren()
+    const links = doc.createElement('div')
+    links.className = 'annotationLayer'
     const linkService = {
         goToDestination: () => {},
         getDestinationHash: dest => JSON.stringify(dest),
         addLinkAttributes: (link, url) => link.href = url,
     }
-    await new pdfjsLib.AnnotationLayer({ page, viewport, div, linkService })
-        .render({ annotations: await page.getAnnotations() })
+    const annotations = await page.getAnnotations()
+    if (doc.srRender !== job) return
+    await new pdfjsLib.AnnotationLayer({ page, viewport, div: links, linkService })
+        .render({ annotations })
+    if (doc.srRender === job) swapIn(div, links)
 }
 
 const renderPage = async (page, getImageBlob, onRendered) => {

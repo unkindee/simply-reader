@@ -136,13 +136,40 @@ module.exports = async (win, app) => {
   // restore the safety copy itself, within the same minute: it must not be overwritten
   const firstFile = path.join(safetyDir, first[0])
   const sizeBefore = fs.statSync(firstFile).size
+  // five older safety copies: after this restore only the 5 newest copies stay
+  for (let i = 1; i <= 5; i++) {
+    const old = path.join(safetyDir, `Before restore 2020-01-0${i} 10.00.zip`)
+    fs.writeFileSync(old, 'old')
+    fs.utimesSync(old, new Date(2020, 0, i), new Date(2020, 0, i))
+  }
   await restoreFile(firstFile)
   const second = fs.readdirSync(safetyDir)
   log('  safety copies after 2nd restore:', JSON.stringify(second))
+  const real = second.filter(n => !n.startsWith('Before restore 2020'))
   const st2 = await js(`return await window.api.stats.get()`)
   const ms2 = Object.values(st2.days ?? {}).reduce((a, d) => a + (d.ms ?? 0), 0)
-  check('restoring the safety copy works and keeps it', second.length === 2 && fs.existsSync(firstFile) && fs.statSync(firstFile).size === sizeBefore && ms2 >= 1800000,
-    `files=${second.length} ms=${ms2} toast=${await js(`return [...document.querySelectorAll('.toast')].map(t => t.textContent).join(' | ')`)}`)
+  check('restoring the safety copy works and keeps it', real.length === 2 && fs.existsSync(firstFile) && fs.statSync(firstFile).size === sizeBefore && ms2 >= 1800000,
+    `files=${real.length} ms=${ms2} toast=${await js(`return [...document.querySelectorAll('.toast')].map(t => t.textContent).join(' | ')`)}`)
+  check('only the 5 newest safety copies are kept', second.length === 5 && !second.includes('Before restore 2020-01-01 10.00.zip'), `files=${second.length}`)
+
+  // --- the backup dialog stays open while it works (Esc is ignored until it's done)
+  let releaseSave
+  dialog.showSaveDialog = () => new Promise(r => { releaseSave = () => r({ canceled: false, filePath: path.join(SB, 'b2.zip') }) })
+  await js(`document.querySelector('#lib-backup').click()`)
+  await until(`return document.querySelector('#backup-dialog').open && !document.querySelector('#bk-create').disabled`)
+  await js(`document.querySelector('#bk-create').click()`)
+  await until(`return document.querySelector('#backup-dialog').classList.contains('busy')`)
+  key('Escape')
+  await js(`document.querySelector('#backup-dialog').click()`) // a click on the backdrop
+  await sleep(300)
+  const stillOpen = await js(`return document.querySelector('#backup-dialog').open`)
+  releaseSave()
+  dialog.showSaveDialog = async () => ({ canceled: false, filePath: path.join(SB, 'b3.zip') })
+  await until(`return !document.querySelector('#backup-dialog').classList.contains('busy')`)
+  key('Escape')
+  await sleep(300)
+  check('backup dialog stays open while busy, closes after', stillOpen && !(await js(`return document.querySelector('#backup-dialog').open`)) && fs.existsSync(path.join(SB, 'b2.zip')),
+    `open while busy=${stillOpen}`)
   await shot('library')
 
   // --- no backup or restore while an unfinished restore waits for a restart
@@ -200,6 +227,45 @@ module.exports = async (win, app) => {
   await sleep(1500)
   const twoOn = await idx()
   check('quick next+prev stays, next+next moves two spreads', back === start && twoOn > start + 2, `start=${start} back=${back} twoOn=${twoOn}`)
+
+  await js(`document.querySelector('#btn-library').click()`)
+  await until(`return document.body.dataset.view === 'library'`)
+
+  // --- a PDF: Go to page, then Back returns; quick resizes leave one text layer per page
+  await js(`[...document.querySelectorAll('#lib-grid .card')].find(c => /sample\\.pdf/i.test(c.title)).click()`)
+  await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
+  await sleep(2000)
+  const pdfIndex = () => js(`return document.querySelector('foliate-view').renderer.index`)
+  const pdfStart = await pdfIndex()
+  await js(`document.querySelector('#loc-left').click()`)
+  await until(`return !document.querySelector('#goto-pop').hidden`)
+  await js(`document.querySelector('#goto-input').value = '3'; document.querySelector('#goto-pop').requestSubmit()`)
+  await sleep(1500)
+  const jumped = await pdfIndex()
+  await js(`document.querySelector('#history-back').click()`)
+  await sleep(1500)
+  const returned = await pdfIndex()
+  check('Go to page, then Back returns', jumped === 2 && returned === pdfStart, `start=${pdfStart} jumped=${jumped} back=${returned}`)
+  const [w, h] = win.getSize()
+  for (const d of [-120, 60, -40, 100, 0]) { win.setSize(w + d, h); await sleep(40) }
+  await sleep(2500)
+  const layers = await js(`
+    return document.querySelector('foliate-view').renderer.getContents().filter(({ doc }) => doc?.querySelector('.textLayer')).map(({ doc }) => {
+      const t = doc.querySelector('.textLayer') // (a blank page beside the first has none)
+      return t.textContent.split('of the test PDF').length - 1
+    })`)
+  check('PDF text layer once per page after quick resizes', layers.length && layers.every(n => n === 1), JSON.stringify(layers))
+  const pdfHl = await js(`
+    const { doc } = document.querySelector('foliate-view').renderer.getContents().find(({ doc }) => doc?.querySelector('.textLayer span'))
+    const span = doc.querySelector('.textLayer span'), range = doc.createRange()
+    range.selectNodeContents(span)
+    doc.getSelection().removeAllRanges(); doc.getSelection().addRange(range)
+    doc.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+    await new Promise(r => setTimeout(r, 300))
+    document.querySelector('#sel-pop .hl-color[data-color="green"]').click()
+    await new Promise(r => setTimeout(r, 600))
+    return [...doc.querySelectorAll('svg')].reduce((n, s) => n + s.childElementCount, 0)`)
+  check('PDF highlight drawn', pdfHl > 0, `svg children=${pdfHl}`)
 
   check('no renderer errors', errors.length === 0, errors.slice(0, 5).join(' || '))
 }
