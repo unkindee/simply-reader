@@ -13,4 +13,13 @@ async function rename(from, to) {
   }
 }
 
-module.exports = { rename }
+// The same for reading: a file held open for a moment isn't a missing file.
+async function readFile(file, encoding) {
+  for (let wait = 50; ; wait *= 2) {
+    try { return await fs.readFile(file, encoding) }
+    catch (e) { if (!BUSY.has(e.code) || wait > 3200) throw e }
+    await new Promise(r => setTimeout(r, wait))
+  }
+}
+
+module.exports = { rename, readFile }

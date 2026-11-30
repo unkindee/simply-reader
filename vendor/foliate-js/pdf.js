@@ -36,7 +36,6 @@ const render = (page, doc, zoom, onRendered) => {
     const job = doc.srRender = { scale }
     doc.documentElement.style.transform = `scale(${1 / devicePixelRatio})`
     doc.documentElement.style.transformOrigin = 'top left'
-    doc.documentElement.style.setProperty('--scale-factor', scale)
     const viewport = page.getViewport({ scale })
     const fit = Math.min(1, Math.sqrt(MAX_CANVAS_PIXELS / (viewport.width * viewport.height)))
     const canvasViewport = fit < 1 ? page.getViewport({ scale: scale * fit }) : viewport
@@ -53,6 +52,9 @@ const render = (page, doc, zoom, onRendered) => {
         await job.task.promise
         if (doc.srRender !== job) return false
         doc.querySelector('#canvas').replaceChildren(doc.adoptNode(canvas))
+        // the text and link layers are sized by --scale-factor: changed with the picture, not
+        // before it, so the old layers keep matching the old picture while the new one is drawn
+        doc.documentElement.style.setProperty('--scale-factor', scale)
         return true
     })().catch(e => {
         if (e?.name !== 'RenderingCancelledException') {

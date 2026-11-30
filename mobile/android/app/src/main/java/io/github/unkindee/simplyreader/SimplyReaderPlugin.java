@@ -69,11 +69,25 @@ public class SimplyReaderPlugin extends Plugin {
 
     @Override
     public void load() {
+        removeLeftovers();
         Intent intent = getActivity().getIntent();
         // Started again from Recents (after Back, or after Android ended the app), the activity
         // gets the intent that first started it: an "Open with" book would be imported and
         // opened again, over whatever was being read. setAction() below doesn't survive that.
         if (intent != null && (intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) handleIncoming(intent);
+    }
+
+    /**
+     * Temp files left when Android ended the app mid-write (a book being imported, a safety
+     * copy, a cover or a data file). Runs before anything is written in this start.
+     */
+    private void removeLeftovers() {
+        File files = getContext().getFilesDir();
+        String[][] sweeps = { { "books", ".part" }, { "backups", ".part" }, { "covers", ".tmp" }, { "", ".tmp" } };
+        for (String[] s : sweeps) {
+            File[] kids = new File(files, s[0]).listFiles();
+            if (kids != null) for (File k : kids) if (k.isFile() && k.getName().endsWith(s[1])) k.delete();
+        }
     }
 
     @Override
@@ -279,6 +293,9 @@ public class SimplyReaderPlugin extends Plugin {
     @ActivityCallback
     private void pickBooksResult(PluginCall call, ActivityResult result) {
         if (call == null) return;
+        // Android ended the app while the picker was open: the call that asked is gone with the
+        // old page, so the books are handed over like ones sent from another app (openFiles)
+        boolean dangling = PluginCall.CALLBACK_ID_DANGLING.equals(call.getCallbackId());
         List<Uri> uris = new ArrayList<>();
         Intent data = result.getData();
         if (result.getResultCode() == Activity.RESULT_OK && data != null) {
@@ -286,7 +303,12 @@ public class SimplyReaderPlugin extends Plugin {
             if (clip != null) for (int k = 0; k < clip.getItemCount(); k++) uris.add(clip.getItemAt(k).getUri());
             else if (data.getData() != null) uris.add(data.getData());
         }
-        work.execute(() -> call.resolve(importAll(uris)));
+        if (dangling && uris.isEmpty()) return; // cancelled: nobody is waiting for the answer
+        work.execute(() -> {
+            JSObject r = importAll(uris);
+            if (dangling) deliverOpened(r);
+            else call.resolve(r);
+        });
     }
 
     private JSObject importAll(List<Uri> uris) {
@@ -323,19 +345,21 @@ public class SimplyReaderPlugin extends Plugin {
         uris.removeIf(u -> !"content".equals(u.getScheme()) && !"file".equals(u.getScheme()));
         if (uris.isEmpty()) return;
         intent.setAction(Intent.ACTION_MAIN); // not again after a configuration change
-        work.execute(() -> {
-            JSObject r = importAll(uris);
-            synchronized (openedRefs) {
-                if (hasListeners("openFiles")) {
-                    notifyListeners("openFiles", r);
-                    return;
-                }
-                try {
-                    for (int k = 0; k < r.getJSONArray("refs").length(); k++) openedRefs.add(r.getJSONArray("refs").getString(k));
-                    for (int k = 0; k < r.getJSONArray("errors").length(); k++) openedErrors.add(JSObject.fromJSONObject(r.getJSONArray("errors").getJSONObject(k)));
-                } catch (Exception ignored) {}
+        work.execute(() -> deliverOpened(importAll(uris)));
+    }
+
+    /** imported books for the page: sent now if it listens, else kept until it asks (takeOpenedFiles) */
+    private void deliverOpened(JSObject r) {
+        synchronized (openedRefs) {
+            if (hasListeners("openFiles")) {
+                notifyListeners("openFiles", r);
+                return;
             }
-        });
+            try {
+                for (int k = 0; k < r.getJSONArray("refs").length(); k++) openedRefs.add(r.getJSONArray("refs").getString(k));
+                for (int k = 0; k < r.getJSONArray("errors").length(); k++) openedErrors.add(JSObject.fromJSONObject(r.getJSONArray("errors").getJSONObject(k)));
+            } catch (Exception ignored) {}
+        }
     }
 
     @PluginMethod
@@ -450,18 +474,22 @@ public class SimplyReaderPlugin extends Plugin {
         }
         Uri uri = data.getData();
         work.execute(() -> {
-            try (OutputStream out = getContext().getContentResolver().openOutputStream(uri, "wt")) {
-                if (out == null) throw new IOException("The file couldn’t be written");
-                String text = call.getString("text");
-                if (text != null) out.write(text.getBytes(StandardCharsets.UTF_8));
-                else {
-                    try (InputStream in = new FileInputStream(file(call, "path"))) {
-                        byte[] buf = new byte[256 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            try {
+                // "w": the document is new and empty (some providers refuse "wt")
+                try (OutputStream out = getContext().getContentResolver().openOutputStream(uri, "w")) {
+                    if (out == null) throw new IOException("The file couldn’t be written");
+                    String text = call.getString("text");
+                    if (text != null) out.write(text.getBytes(StandardCharsets.UTF_8));
+                    else {
+                        try (InputStream in = new FileInputStream(file(call, "path"))) {
+                            byte[] buf = new byte[256 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                        }
                     }
+                    out.flush();
                 }
-                out.flush();
+                // only once it's closed: a provider (or a full card) can fail as it commits the file
                 JSObject r = new JSObject();
                 r.put("saved", true);
                 r.put("name", displayName(uri));

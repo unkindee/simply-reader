@@ -142,6 +142,14 @@ function flushSettings() {
   settingsPending = false
   return api.settings.set(G).catch(e => { console.error(e); settingsPending = true })
 }
+// Saves kept until written (book settings, position, notes) are stamped per book: a failed save
+// is put back for the next try only if no newer one was made for that book since, so an older
+// save never ends up written over a newer one.
+let saveStampN = 0
+const latestStamp = new Map() // 'kind:path' -> stamp of the newest save made
+const stamp = (kind, path) => { const n = ++saveStampN; latestStamp.set(kind + ':' + path, n); return n }
+const isNewest = (kind, p) => latestStamp.get(kind + ':' + p.path) === p.stamp
+
 let bookPrefsPending = null
 const saveBookPrefsSoon = debounce(flushBookPrefs, 300)
 function flushBookPrefs() {
@@ -150,13 +158,13 @@ function flushBookPrefs() {
   bookPrefsPending = null
   return p ? api.library.upsert(p.path, { prefs: p.prefs }).catch(e => {
     console.error(e)
-    bookPrefsPending ??= p // unless newer settings are already waiting
+    if (!bookPrefsPending && isNewest('prefs', p)) bookPrefsPending = p
   }) : undefined
 }
 function storeBookPrefs() {
   const prefs = { ...bookPrefs }
   if (libCache[current.id]) libCache[current.id].prefs = prefs
-  bookPrefsPending = { path: current.path, prefs }
+  bookPrefsPending = { path: current.path, prefs, stamp: stamp('prefs', current.path) }
   saveBookPrefsSoon()
   syncScopeUI()
 }
@@ -343,7 +351,8 @@ function initSettingsUI() {
 const changeFontSize = dir => setSetting('fontSize', Math.min(40, Math.max(10, S.fontSize + dir)))
 // Ctrl+wheel / Ctrl+= / Ctrl+- / Ctrl+0: zoom fixed-layout pages, resize reflowable text
 const zoomBy = dir => view?.isFixedLayout ? zoomStep(dir) : changeFontSize(dir)
-const resetZoom = () => view?.isFixedLayout ? setSetting('pdfZoom', 'fit-page') : setSetting('fontSize', DEFAULTS.fontSize)
+// back to the user's default (G), not the built-in one: a book that follows the defaults keeps doing so
+const resetZoom = () => view?.isFixedLayout ? setSetting('pdfZoom', G.pdfZoom) : setSetting('fontSize', G.fontSize)
 
 // ---------------------------------------------------------------- helpers
 const langMap = x => !x ? '' : typeof x === 'string' ? x : x[Object.keys(x)[0]] ?? ''
@@ -456,17 +465,23 @@ async function upgradeCovers() {
   coverUpgradeRunning = true
   let changed = false
   try {
-    for (const b of Object.values(libCache)) {
+    // by id, reading libCache each time: while this waits, the user may set a cover of their
+    // own (Edit details) or remove the book, and an old copy of the entry wouldn't know
+    const due = b => b && !b.missing && !b.customCover && b.coverRes !== COVER_RES
+    for (const id of Object.keys(libCache)) {
       if (restoring) break
-      if (b.missing || b.customCover || b.coverRes === COVER_RES) continue
+      if (!due(libCache[id])) continue
       while (current) await wait(2000) // never compete with the open book
       await new Promise(r => (window.requestIdleCallback ?? setTimeout)(r))
+      const b = libCache[id]
+      if (!due(b)) continue
       let book
       try {
         const { name, data } = await api.readBook(b.path)
         book = await makeBook(new File([data], name))
         const cover = await makeThumb(book)
         if (restoring) break
+        if (!due(libCache[id]) || libCache[id].path !== b.path) continue
         const entry = await api.library.upsert(b.path, cover ? { cover, coverRes: COVER_RES } : { coverRes: COVER_RES })
         libCache[entry.id] = { ...libCache[entry.id], ...entry }
         changed ||= !!cover
@@ -582,6 +597,7 @@ function renderLibrary() {
         el('div', { class: 'pbar' }, el('i', { style: `width:${(last.fraction ?? 0) * 100}%` })),
         el('div', { class: 'pmeta', text: `${pct.format(last.fraction ?? 0)} read` }))))
     cont.onclick = () => openBook(last.path)
+    cont.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openBook(last.path) } }
   }
   renderGoalStrip()
 
@@ -607,6 +623,7 @@ function renderLibrary() {
     if (badge) card.append(el('span', { class: 'badge' + (badge === 'NEW' ? ' new' : ''), text: badge }))
     const more = el('button', { class: 'more', title: 'More', 'aria-label': 'More options' }, icon('i-dots'))
     more.onclick = e => { e.stopPropagation(); showCardMenu(b, more.getBoundingClientRect()) }
+    more.onkeydown = e => e.stopPropagation() // Enter opens the menu, not the book
     card.append(more, coverEl(b),
       el('div', { class: 'title', text: b.title }),
       el('div', { class: 'author', text: b.author || b.format || '' }))
@@ -815,6 +832,19 @@ const EMBLEMS = ['❦', '✦', '◆', '✻', '❧', '✢', '●']
 const hslParts = c => (/hsl\(\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%/.exec(c) ?? [0, 20, 35, 30]).slice(1).map(Number)
 const shelfGeom = new WeakMap() // spine element -> { w, h, hash } used by the shelf layout
 const spineColorPending = new Map() // book id -> promise of the color being derived from its cover
+const spineColorFailed = new Set() // cover URLs no color could be taken from (this session)
+let spineColorRunning = 0
+const spineColorQueue = []
+// run a derivation when fewer than two are running
+function spineColorSlot(fn) {
+  return new Promise(resolve => {
+    const start = () => {
+      spineColorRunning++
+      fn().then(resolve, () => resolve(null)).finally(() => { spineColorRunning--; spineColorQueue.shift()?.() })
+    }
+    if (spineColorRunning < 2) start(); else spineColorQueue.push(start)
+  })
+}
 
 function spineEl(b) {
   const h = hashStr(b.title + b.path)
@@ -884,12 +914,15 @@ function spineEl(b) {
   book.onmouseleave = book.onblur = hideShelfTip
   // older library entries: derive the binding color from the cover once and remember it;
   // re-renders while it runs share the same derivation instead of starting another
-  if (!b.spineColor && b.cover) {
+  // A cover that can't be read is remembered for the session, so it isn't decoded again at
+  // every re-render; at most two covers are decoded at once (an old library's first shelf).
+  if (!b.spineColor && b.cover && !spineColorFailed.has(b.cover)) {
     let pending = spineColorPending.get(b.id)
     if (!pending) {
-      pending = spineColorFrom(b.cover).then(c => {
+      pending = spineColorSlot(() => spineColorFrom(b.cover)).then(c => {
         spineColorPending.delete(b.id)
-        if (c) { b.spineColor = c; api.library.upsert(b.path, { spineColor: c }) }
+        if (c) { b.spineColor = c; api.library.upsert(b.path, { spineColor: c }).catch(e => console.warn('spine color', e)) }
+        else spineColorFailed.add(b.cover)
         return c
       })
       spineColorPending.set(b.id, pending)
@@ -1000,16 +1033,31 @@ new ResizeObserver(([entry]) => {
   renderLibrarySoon()
 }).observe($('#library'))
 
-let menuBook = null
+let menuBook = null, menuOpener = null
+const menuItems = () => $$('#card-menu button').filter(x => !x.hidden)
 function showCardMenu(b, rect) {
   menuBook = b
+  menuOpener = document.activeElement
   const m = $('#card-menu')
   m.hidden = false
   const { width, height } = m.getBoundingClientRect()
   m.style.left = Math.min(rect.left, innerWidth - width - 8) + 'px'
   m.style.top = (rect.bottom + height + 8 > innerHeight ? rect.top - height - 4 : rect.bottom + 4) + 'px'
   menuAnchor = m.getBoundingClientRect() // where follow-up pop-ups (Collections) open
+  menuItems()[0]?.focus() // keyboard users land in the menu (it sits at the end of the page)
 }
+// arrows move through the menu, Escape closes it and goes back to the book it was opened from
+$('#card-menu').addEventListener('keydown', e => {
+  const items = menuItems(), i = items.indexOf(document.activeElement)
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault(); e.stopPropagation()
+    items[(i + (e.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length]?.focus()
+  } else if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation()
+    $('#card-menu').hidden = true
+    menuOpener?.focus?.()
+  }
+})
 let menuAnchor = null
 $('#card-menu').addEventListener('click', async e => {
   const action = e.target.closest('button')?.dataset.cm
@@ -1090,7 +1138,8 @@ async function openBookInfo(b) {
   flushReading()
   const [st] = await Promise.all([api.stats.get().catch(() => null)])
   if (st) statsCache = st
-  renderBookInfo(b, b.info?.v === INFO_V ? b.info : null)
+  // a missing book can't be read: show what's known instead of "Reading the book…"
+  renderBookInfo(b, b.info?.v === INFO_V ? b.info : b.missing ? b.info ?? {} : null)
   const dlg = $('#info-dialog')
   if (!dlg.open) dlg.showModal()
   dlg.focus()
@@ -1129,7 +1178,10 @@ function renderBookInfo(b, info) {
   const marks = isCurrent ? bookmarks : b.bookmarks ?? []
   const withNote = notes.filter(a => a.note?.trim()).length
   const spent = statsCache?.books?.[b.id] ?? 0
-  const layoutPages = b.pagination?.pages?.reduce((s, n) => s + n, 0) || 0
+  // the open book: the count for the layout on screen, once complete; another book: the count
+  // for the layout it was last read in
+  const layoutPages = isCurrent ? (pager?.complete ? pager.total : 0)
+    : b.pagination?.pages?.reduce((s, n) => s + n, 0) || 0
 
   $('#info-cover').replaceChildren(coverEl(b))
   $('#info-title').textContent = b.title
@@ -1142,7 +1194,7 @@ function renderBookInfo(b, info) {
 
   // pages: fixed pages for PDFs/comics, the count at your layout once paginated, else an estimate
   const pages = info.fixedPages ? [fmtNum(info.fixedPages), 'pages']
-    : layoutPages ? [fmtNum(layoutPages), 'pages', 'at your current text size and layout']
+    : layoutPages ? [fmtNum(layoutPages), 'pages', isCurrent ? 'at your current text size and layout' : 'at the text size and layout you last read it in']
     : info.words ? ['~' + fmtNum(Math.max(1, Math.round(info.words / WORDS_PER_PAGE))), 'pages', `estimated at ${WORDS_PER_PAGE} words a page`]
     : [loading ? '…' : '—', 'pages']
   const words = info.words ? [fmtNum(info.words), 'words'] : [loading ? '…' : '—', 'words', loading ? 'counting…' : info.fixedPages ? 'not available for this format' : '']
@@ -1261,8 +1313,10 @@ $('#ed-restore').onclick = async () => {
     console.error(e)
     toast('Could not read the book file', 'error')
   } finally {
-    setEditBusy(false)
-    $('#ed-restore').disabled = false
+    if (st === edit) { // not another book's dialog, opened meanwhile
+      setEditBusy(false)
+      $('#ed-restore').disabled = false
+    }
   }
 }
 $('#ed-cancel').onclick = () => $('#edit-dialog').close()
@@ -1417,7 +1471,7 @@ function suggestionItem(r, gen) {
       setEditBusy(false)
       if (blob) await useCoverImage(blob, st)
       else toast('That cover could not be downloaded', 'error')
-    } finally { setEditBusy(false) }
+    } finally { if (st === edit) setEditBusy(false) }
   }
   use.onclick = () => choose(true)
   coverOnly.onclick = () => choose(false)
@@ -1508,14 +1562,26 @@ function renderCollectionList() {
   $('#cp-list').replaceChildren(...(names.length ? names.map(name => {
     const box = el('input', { type: 'checkbox' })
     box.checked = mine.includes(name)
-    box.onchange = () => setBookCollections(b, box.checked ? [...mine, name] : mine.filter(x => x !== name))
+    box.onchange = () => { // from the entry as it is now: a box ticked just before may still be saving
+      const now = collectionsOf(libCache[b.id] ?? b)
+      setBookCollections(b, box.checked ? [...now, name] : now.filter(x => x !== name))
+    }
     return el('label', {}, box, el('span', { text: name }))
   }) : [el('div', { class: 'empty-note', text: 'No collections yet. Name one below, e.g. “To read”.' })]))
 }
 async function setBookCollections(b, list) {
   const collections = [...new Set(list)]
-  const entry = await api.library.upsert(b.path, { collections })
-  libCache[entry.id] = { ...libCache[entry.id], ...entry }
+  // in libCache at once, so a change made before this save is done builds on this one
+  if (libCache[b.id]) libCache[b.id] = { ...libCache[b.id], collections }
+  try {
+    const entry = await api.library.upsert(b.path, { collections })
+    // an earlier save's answer can come after a later change: libCache keeps the latest list
+    libCache[entry.id] = { ...libCache[entry.id], ...entry, collections: libCache[entry.id]?.collections ?? entry.collections }
+  } catch (e) {
+    console.error('collections', e)
+    toast('The collections couldn’t be saved', 'error')
+    await refreshLibrary()
+  }
   renderCollectionList()
   renderLibrary()
 }
@@ -1610,25 +1676,41 @@ function noteReading(fraction) {
   // pages read: from the page numbers when they're known (a two-page spread is two pages),
   // otherwise one per forward page turn; jumps and going back don't count
   const page = currentPageNumber()
+  // A jump (contents, search, End, the slider, a link, Back, Go to page) isn't a turn, however
+  // short; nor is a move made by a new layout (a resize, a rotation, a new text size).
+  const layout = layoutKey(), sameLayout = layout === readLayout
+  readLayout = layout
+  const turning = !jumping && sameLayout
   let turnedForward = false
   if (page != null && readPage != null) {
     const diff = page - readPage
-    turnedForward = diff > 0 && diff <= 4
+    turnedForward = turning && diff > 0 && diff <= 4
     if (turnedForward) addReading(0, diff)
   } else if (page == null && readFraction != null) {
     const step = (fraction - readFraction) * (current.length || 0)
-    turnedForward = step > 0 && step < 15000
-    if (turnedForward) addReading(0, 1)
+    turnedForward = turning && step > 0 && step < 15000
+    if (turnedForward && S.flow === 'scrolled') {
+      // scrolling reports a move at every pause: count the distance read in pages instead
+      scrolledUnits += step
+      const per = unitsPerPage(), n = Math.floor(scrolledUnits / per)
+      if (n) { addReading(0, n); scrolledUnits -= n * per }
+    } else if (turnedForward) addReading(0, 1)
   }
   if (page !== readPage || fraction !== readFraction) { readPage = page; readFraction = fraction }
   // remember when a book was finished, once: only when the end is reached by turning pages,
   // not by jumping there (End, the progress slider, the contents, a search result)
   const entry = libCache[current.id]
-  if (fraction >= FINISHED && turnedForward && entry && !entry.finishedAt) {
-    entry.finishedAt = Date.now()
-    api.library.upsert(current.path, { finishedAt: entry.finishedAt })
-  }
+  if (fraction >= FINISHED && turnedForward && entry && !entry.finishedAt)
+    entry.finishedAt = Date.now() // saved with the position (queuePosition), retried if that fails
 }
+let readLayout = null, scrolledUnits = 0
+// size units in a page: from the book's last page count, else about a page of text
+function unitsPerPage() {
+  const pages = libCache[current?.id]?.pagination?.pages?.reduce((a, n) => a + n, 0)
+  return pages && current.length ? Math.max(500, current.length / pages) : 2500
+}
+// set while the renderer jumps (every jump goes through renderer.goTo; page turns don't)
+let jumping = 0, jumpGen = 0
 function addReading(ms, pages) {
   const day = dayKey(), bookId = current?.id ?? null
   if (readPending.day && (readPending.day !== day || readPending.bookId !== bookId)) flushReading()
@@ -2082,8 +2164,11 @@ async function openBookNow(path) {
   if (current?.path === path && view) return showView('reader')
   await closeBookNow()
   showLoading('Opening…')
+  let book = null
   try {
-    const [id, { name, file, book }] = await Promise.all([api.bookId(path), loadFile(path)])
+    const [id, loaded] = await Promise.all([api.bookId(path), loadFile(path)])
+    const { name, file } = loaded
+    book = loaded.book
     // titles and authors edited by the user win over the book's own metadata
     const info = { ...bookInfo(book, name), ...libCache[id]?.custom }
     const extra = await coverFields(book, libCache[id])
@@ -2108,6 +2193,14 @@ async function openBookNow(path) {
       })
     })
     await view.open(book)
+    // every jump goes through the renderer's goTo (foliate's own links and history too; page
+    // turns don't): a move reported meanwhile isn't a page turn (noteReading)
+    const renderer = view.renderer, rendererGoTo = renderer.goTo.bind(renderer)
+    renderer.goTo = async target => {
+      const gen = jumpGen // a jump still running when the book closes doesn't count for the next
+      jumping++
+      try { return await rendererGoTo(target) } finally { if (gen === jumpGen) jumping-- }
+    }
     document.body.classList.toggle('fxl', view.isFixedLayout)
     document.body.classList.toggle('is-pdf', info.format === 'PDF')
     view.addEventListener('relocate', onRelocate)
@@ -2148,7 +2241,9 @@ async function openBookNow(path) {
     view.renderer.focusView?.()
   } catch (e) {
     console.error(e)
+    const shown = book && view?.book === book // then closeBookNow destroys it
     await closeBookNow()
+    if (!shown) try { book?.destroy?.() } catch {}
     showView('library')
     const msg = /not supported/i.test(e.message) ? 'This file type is not supported'
       : /drm|encrypt/i.test(e.message) ? 'This book is DRM-protected and cannot be opened'
@@ -2176,11 +2271,15 @@ async function closeBookNow() {
   pageAnim?.finish()
   flushReading()
   await flushPosition()
+  // view.close() only tears down the renderer: the book itself (a PDF on the shared worker,
+  // a comic's page URLs, a MOBI's records) is freed only by destroy()
+  const book = view.book
   try { view.close() } catch (e) { console.error(e) }
   view.remove()
+  try { book?.destroy?.() } catch (e) { console.error(e) }
   view = null; current = null; lastLoc = null; annotations = []; bookmarks = []; linkFollowed = false
   // after the awaits: a relocate during them would otherwise carry this book's page into the next
-  readFraction = null; readPage = null
+  readFraction = null; readPage = null; readLayout = null; scrolledUnits = 0; jumping = 0; jumpGen++
   syncBookLayout()
   pagerJob++; pager = null; pagerCache = new Map(); clearTimeout(pagerTimer)
   fxlLayers = []
@@ -2213,7 +2312,10 @@ async function backToLibrary() {
 let pendingPos = null
 const flushPositionSoon = debounce(flushPosition, 700)
 function queuePosition(data) {
-  pendingPos = { path: current.path, data }
+  // a finish date travels with every position save, so it isn't lost with a failed one
+  const finishedAt = libCache[current.id]?.finishedAt
+  if (finishedAt) data.finishedAt = finishedAt
+  pendingPos = { path: current.path, data, stamp: stamp('pos', current.path) }
   flushPositionSoon()
 }
 async function flushPosition() {
@@ -2226,14 +2328,14 @@ async function flushPosition() {
     libCache[entry.id] = entry
   } catch (e) {
     console.error('position not saved', e)
-    if (!/not found/i.test(e?.message)) pendingPos ??= p // tried again with the next save
+    if (!/not found/i.test(e?.message) && !pendingPos && isNewest('pos', p)) pendingPos = p // tried again with the next save
   }
 }
 // highlights, notes and bookmarks: a failed save is kept and tried again (flushNotes)
 let notesPending = null
 function persistNotes() {
   if (!current) return undefined
-  notesPending = { path: current.path, data: { annotations: annotations.map(({ index, ...a }) => a), bookmarks: [...bookmarks] } }
+  notesPending = { path: current.path, data: { annotations: annotations.map(({ index, ...a }) => a), bookmarks: [...bookmarks] }, stamp: stamp('notes', current.path) }
   return flushNotes()
 }
 function flushNotes() {
@@ -2241,7 +2343,7 @@ function flushNotes() {
   notesPending = null
   return p ? api.library.upsert(p.path, p.data).catch(e => {
     console.error('notes not saved', e)
-    if (!notesPending) { notesPending = p; toast('Couldn’t save your notes. They’ll be saved again shortly.', 'error', 5000) }
+    if (!notesPending && isNewest('notes', p)) { notesPending = p; toast('Couldn’t save your notes. They’ll be saved again shortly.', 'error', 5000) }
   }) : undefined
 }
 // everything pending, e.g. when the app goes to the background: Android may stop it any time after
@@ -2409,7 +2511,10 @@ async function runPagination() {
     cachePages(key, pages)
     setPager(key, pages, true)
     updatePageNumbers()
+    const id = current.id
     api.library.upsert(current.path, { pagination: savedPagination(key, pages) })
+      .then(e => { if (libCache[id]) libCache[id].pagination = e.pagination })
+      .catch(e => console.warn('page counts not saved', e))
   } catch (e) {
     console.error('pagination failed', e)
     if (job === pagerJob) pager = null
@@ -2572,7 +2677,10 @@ async function openImageViewer(el, doc) {
   $('#iv-caption').textContent = src.caption
   dlg.showModal()
   dlg.focus()
-  try { await ivImg.decode() } catch { if (!ivImg.naturalWidth) { closeImageViewer(); toast("This picture couldn't be shown", 'error'); return } }
+  try { await ivImg.decode() } catch {
+    if (!$('#img-viewer').open) return // closed before the picture was ready: not an error
+    if (!ivImg.naturalWidth) { closeImageViewer(); toast("This picture couldn't be shown", 'error'); return }
+  }
   const vector = /svg/.test(src.src) || src.own
   const page = el.getBoundingClientRect()
   iv.w = ivImg.naturalWidth || src.w || page.width
@@ -2753,9 +2861,12 @@ function onDocLoad({ detail: { doc, index } }) {
 let annotationClicked = false
 let suppressClick = false
 function handleDocClick(e, doc) {
-  if (e.defaultPrevented || e.button !== 0) return
   const sel = doc.getSelection()
-  if (sel && !sel.isCollapsed && sel.toString().trim()) return
+  if (e.defaultPrevented || e.button !== 0 || (sel && !sel.isCollapsed && sel.toString().trim())) {
+    // a highlight in a link, say: the click was handled, and the flag it set mustn't swallow the next one
+    setTimeout(() => { annotationClicked = false }, 10)
+    return
+  }
   setTimeout(() => {
     if (annotationClicked) { annotationClicked = false; return }
     if (suppressClick || anyOverlayOpen()) { suppressClick = false; hidePopovers(); closePanels(); return }
@@ -2847,12 +2958,16 @@ function navigateAndSettle(side) {
 // uses it only for that tap's turn: within a second, on the same page, with the same layout.
 let earlyCapture = null // { at, cfi, rect, promise }
 const rectKey = r => [r.left, r.top, r.width, r.height].map(Math.round).join()
+// A capture that never answers (a window minimised as it's taken) would leave pageCapturing set,
+// and no page would turn again: after 1.5 s the turn goes ahead without the animation.
+const captureArea = r => Promise.race([api.capture({ x: r.left, y: r.top, width: r.width, height: r.height }),
+  wait(1500).then(() => { throw new Error('the page capture took too long') })])
 function captureEarly() {
   if (api.platform !== 'android' || !view || pageAnim || pageCapturing) return
   const effect = pageTurnEffect()
   if (effect === 'none' || !CAN.pageCapture || S.flow !== 'paginated' || matchMedia('(prefers-reduced-motion: reduce)').matches) return
   const r = $('#view-host').getBoundingClientRect()
-  const promise = api.capture({ x: r.left, y: r.top, width: r.width, height: r.height })
+  const promise = captureArea(r)
   promise.catch(() => {}) // a tap that doesn't turn the page never reads it
   earlyCapture = { at: performance.now(), cfi: lastLoc?.cfi, rect: rectKey(r), promise }
 }
@@ -2882,7 +2997,7 @@ async function turnPage(side) {
     const early = earlyCapture
     earlyCapture = null
     const fresh = early && performance.now() - early.at < 1000 && early.cfi === lastLoc?.cfi && early.rect === rectKey(r)
-    const buf = await (fresh ? early.promise : api.capture({ x: r.left, y: r.top, width: r.width, height: r.height }))
+    const buf = await (fresh ? early.promise : captureArea(r))
     url = URL.createObjectURL(new Blob([buf], { type: 'image/jpeg' }))
     const img = new Image()
     img.src = url
@@ -3599,6 +3714,7 @@ function hidePopovers() {
   hideGoto()
   if (noteEdit) closeNoteEditor(true)
 }
+const libPopoverOpen = () => ['#card-menu', '#coll-pop', '#chip-menu', '#theme-pop'].some(s => $(s) && !$(s).hidden)
 const anyOverlayOpen = () => !$('#settings').hidden || !$('#sel-pop').hidden || !$('#note-editor').hidden || !!$('.panel.open')
   || !$('#fn-pop').hidden || !$('#lookup-pop').hidden || !$('#goto-pop').hidden
 $('#scrim').onclick = () => closePanels()
@@ -3968,7 +4084,8 @@ $('#goto-pop').onsubmit = e => {
 function handleKey(e) {
   const k = e.key
   const ctrl = e.ctrlKey || e.metaKey
-  const inField = e.target?.matches?.('input, select, textarea') && e.target.type !== 'range'
+  // the settings sliders take their arrow keys; the progress slider's turn pages
+  const inField = e.target?.matches?.('input, select, textarea') && !(e.target.type === 'range' && !e.target.closest('#settings'))
   if (ctrl && k.toLowerCase() === 'o') { e.preventDefault(); openDialog(); return }
   if (k === 'F11') { e.preventDefault(); toggleFullscreen(); return }
   if (document.body.dataset.view !== 'reader' || !view) {
@@ -3976,7 +4093,7 @@ function handleKey(e) {
     if (libMode === 'list' && !inField && !inDialog) {
       if (ctrl && k.toLowerCase() === 'a') { e.preventDefault(); selectAllListed(); return }
       if (k === 'Delete' && listSel.size) { e.preventDefault(); removeSelected(); return }
-      if (k === 'Escape' && listSel.size && !anyOverlayOpen() && $('#card-menu').hidden) { clearListSelection(); return }
+      if (k === 'Escape' && listSel.size && !anyOverlayOpen() && !libPopoverOpen()) { clearListSelection(); return }
     }
     if (k === 'Escape') hidePopovers()
     return
@@ -4058,8 +4175,7 @@ api.onOpenFiles(paths => {
 function handleBack() {
   const dlg = $$('dialog[open]').at(-1)
   if (dlg) { if (!dlg.classList.contains('busy')) dlg.close(); return }
-  const libPops = ['#card-menu', '#coll-pop', '#chip-menu', '#theme-pop'].some(s => $(s) && !$(s).hidden)
-  if (anyOverlayOpen() || libPops) { hidePopovers(); closePanels(); return }
+  if (anyOverlayOpen() || libPopoverOpen()) { hidePopovers(); closePanels(); return }
   if (document.body.dataset.view === 'reader' && view) {
     if ($('#reader').classList.contains('immersive')) toggleFullscreen(false)
     else backToLibrary()

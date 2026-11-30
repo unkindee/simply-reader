@@ -6,7 +6,7 @@
 // Books are referred to as "sr-book:<file name>", the file being filesDir/books/<file name>.
 // A book's id is sha1(ref).slice(0, 16), the desktop formula applied to the ref.
 import {
-  LIBRARY_FIELDS, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
+  LIBRARY_FIELDS, withoutStaleCover, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo,
 } from '../shared/rules.mjs'
 
@@ -145,7 +145,7 @@ async function libraryUpsert(ref, data) {
   // never create an entry for a file that isn't there
   if (!library.books[id] && !await exists('books/' + name)) throw new Error('File not found')
   const prev = library.books[id] ?? { id, path: ref, added: Date.now(), annotations: [], bookmarks: [] }
-  data = { ...data }
+  data = { ...withoutStaleCover(prev, data) }
   if (typeof data.cover === 'string' && data.cover.startsWith('data:image/jpeg;base64,')) {
     await SR.writeBase64({ path: `covers/${id}.jpg`, data: data.cover.slice(data.cover.indexOf(',') + 1) })
     data.cover = `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}`
@@ -166,9 +166,14 @@ async function libraryRemove(id) {
     if (removed) library.books[id] = removed
     throw e
   }
-  if (removed?.path && isRef(removed.path) && !Object.values(library.books).some(b => b.path === removed.path))
-    await removePath(bookFile(removed.path)).catch(console.error)
-  if (/^[0-9a-f]{16}$/.test(id)) await removePath(`covers/${id}.jpg`).catch(console.error)
+  // As on desktop: after a backup reading these files, and only if the book is still gone
+  // (the same file may have been added again meanwhile, under the same ref and id)
+  await exclusive(async () => {
+    if (library.books[id]) return
+    if (removed?.path && isRef(removed.path) && !Object.values(library.books).some(b => b.path === removed.path))
+      await removePath(bookFile(removed.path)).catch(console.error)
+    if (/^[0-9a-f]{16}$/.test(id)) await removePath(`covers/${id}.jpg`).catch(console.error)
+  })
 }
 
 async function readBook(ref) {
@@ -247,6 +252,7 @@ async function fetchCoverImage(url) {
 // A backup is the same .zip as on desktop. It's written to the cache, then saved where the user
 // chooses with Android's file picker. Restoring copies the chosen file to the cache first.
 const BACKUP_TMP = 'backup' // in the cache
+const EXPORT_TMP = 'export.md' // notes being exported, in the cache
 const SAFETY_DIR = 'backups' // "Before restore …" copies, in private storage
 const SAFETY_KEEP = 3 // phones have less room than computers: older copies are deleted
 let uiPrefs = null
@@ -258,8 +264,30 @@ const exclusive = job => {
   return run
 }
 
+// A restore that couldn't finish or undo its swap is completed at the next start; until then
+// the library's original books are only in REPLACED, which a new restore would delete (as on desktop).
+async function assertNoUnfinishedRestore() {
+  if (await exists(JOURNAL)) throw new Error('Restart Simply Reader to finish the last restore first.')
+}
+
+// "Before restore <date> <time>[ (n)].zip", newest first: by the time in the name, then by n
+// (two in the same minute). A plain name sort would put "… 14.05 (2).zip" before "… 14.05.zip".
+function safetyCopiesNewestFirst(names) {
+  const key = n => /^Before restore (.+?)(?: \((\d+)\))?\.zip$/.exec(n)
+  return names.map(n => [n, key(n)]).filter(([, m]) => m)
+    .sort(([, a], [, b]) => a[1] < b[1] ? 1 : a[1] > b[1] ? -1 : (+(b[2] ?? 1)) - (+(a[2] ?? 1)))
+    .map(([n]) => n)
+}
+// keep the newest few; only after a restore has succeeded (a failed one may be retried, and
+// the copy taken before an earlier restore must still be there to undo it)
+async function pruneSafetyCopies() {
+  for (const n of safetyCopiesNewestFirst(await listDir(SAFETY_DIR)).slice(SAFETY_KEEP))
+    await removePath(`${SAFETY_DIR}/${n}`).catch(() => {})
+}
+
 // writes the archive to `dest` (relative to `root`); returns { size, books }
 async function createBackup(dest, root) {
+  await assertNoUnfinishedRestore()
   await Promise.all([loadLibrary(), loadStats(), loadSettings()])
   const lib = structuredClone(library)
   const manifest = { app: 'Simply Reader', format: 1, created: Date.now(), books: {} }
@@ -315,9 +343,13 @@ const unchanged = e => new Error(`${String(e?.message ?? e).replace(/\.$/, '')}.
 async function openBackup(path, root) {
   const { names, sizes } = await SR.zipList({ path, root })
   const size = new Map(names.map((n, i) => [n, sizes[i]]))
+  // A damaged or made-up backup can't run the app out of memory: each file is read whole (and
+  // copied a few times on its way here), so each has a cap well above what a real one holds
+  const MB = 1024 * 1024
+  const cap = { 'manifest.json': MB, 'prefs.json': MB, 'settings.json': 4 * MB, 'stats.json': 16 * MB, 'library.json': 64 * MB }
   const parse = async n => {
     if (!size.has(n)) return null
-    const { text } = await SR.zipReadText({ path, root, name: n, maxBytes: 256 * 1024 * 1024 })
+    const { text } = await SR.zipReadText({ path, root, name: n, maxBytes: cap[n] ?? MB })
     try { return JSON.parse(text) } catch { return null }
   }
   // a damaged file throws; one that isn't valid JSON counts as missing
@@ -430,8 +462,29 @@ async function swapBack(keep) {
     } else if (!await exists(staged) && await exists(dir)) await SR.rename({ from: dir, to: staged })
   }
 }
+// The journal, or null when no restore was under way. One that exists but can't be parsed
+// means a restore was: deleting the folders then could lose the books, so what can't be
+// worked out throws, and the folders and the journal stay (as on desktop).
+async function readRestoreJournal() {
+  const { text } = await SR.readText({ path: JOURNAL })
+  if (text == null) return null
+  try {
+    const job = JSON.parse(text)
+    if (job && typeof job === 'object') return job
+  } catch {}
+  // the books it kept from this device are the stored ones the new library lists
+  for (const file of [`${STAGING}/library.json`, 'library.json']) {
+    let lib
+    try { lib = JSON.parse((await SR.readText({ path: file })).text) } catch { continue }
+    if (!lib?.books || typeof lib.books !== 'object') continue
+    console.error('restore journal damaged: completing the restore from', file)
+    return { keep: Object.values(lib.books).map(b => b?.path).filter(p => typeof p === 'string' && isRef(p)).map(refName) }
+  }
+  throw new Error('the restore journal is damaged and no library was found to complete it')
+}
+
 async function finishInterruptedRestore() {
-  const job = await readJSON(JOURNAL, null)
+  const job = await readRestoreJournal()
   if (job) {
     const keep = (Array.isArray(job.keep) ? job.keep : []).filter(n => isPlainName(n))
     await swapInStaged(keep)
@@ -445,6 +498,7 @@ async function finishInterruptedRestore() {
 
 async function restoreBackup(file) {
   if (file !== 'cache:' + INCOMING) throw new Error('Choose a backup first')
+  await assertNoUnfinishedRestore()
   const bk = await openBackup(INCOMING, 'cache')
   await Promise.all([loadLibrary(), loadStats(), loadSettings()])
   let safety = null, next
@@ -457,8 +511,6 @@ async function restoreBackup(file) {
       for (let n = 2; taken.has(name); n++) name = numbered(`Before restore ${ymdhm()}.zip`, n)
       await createBackup(`${SAFETY_DIR}/${name}`, 'files')
       safety = name
-      const old = (await listDir(SAFETY_DIR)).filter(n => /^Before restore .*\.zip$/.test(n)).sort().reverse().slice(SAFETY_KEEP)
-      for (const n of old) await removePath(`${SAFETY_DIR}/${n}`).catch(() => {})
     }
     next = await stageRestore(bk)
   } catch (e) {
@@ -491,13 +543,13 @@ async function restoreBackup(file) {
   }
   await removePath(JOURNAL).catch(e => console.error('restore: journal', e))
   await Promise.all([removePath(STAGING), removePath(REPLACED), removePath('restore', 'cache')]).catch(e => console.error('restore: cleanup', e))
+  await pruneSafetyCopies().catch(e => console.error('restore: could not remove old safety copies', e))
   return { books: Object.keys(next.library.books).length, prefs: bk.prefs, safety }
 }
 
 // "Copies saved before a restore": save the newest one where the user chooses
 async function exportSafetyCopy() {
-  const names = (await listDir(SAFETY_DIR)).filter(n => /\.zip$/.test(n)).sort()
-  const name = names.at(-1)
+  const [name] = safetyCopiesNewestFirst(await listDir(SAFETY_DIR))
   if (!name) throw new Error('There are no copies saved before a restore')
   await SR.saveDocument({ path: `${SAFETY_DIR}/${name}`, root: 'files', name, mime: 'application/zip' })
 }
@@ -566,7 +618,12 @@ window.api = {
   capture,
   saveText: async (name, text) => {
     const safe = String(name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 150)
-    return (await SR.saveDocument({ name: safe, text: String(text), mime: 'text/markdown' })).saved
+    // Through a file, not the call: Android keeps a call's options while the picker is open,
+    // and a long notes export would pass what it allows there (the app would close).
+    await SR.writeText({ path: EXPORT_TMP, root: 'cache', text: String(text) })
+    try {
+      return (await SR.saveDocument({ path: EXPORT_TMP, root: 'cache', name: safe, mime: 'text/markdown' })).saved
+    } finally { await removePath(EXPORT_TMP, 'cache').catch(() => {}) }
   },
   // Android only
   onBackButton: cb => App.addListener('backButton', () => cb()),

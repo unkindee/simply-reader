@@ -6,7 +6,7 @@ const crypto = require('node:crypto')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const files = require('./files')
 // library rules shared with the Android version
-const { LIBRARY_FIELDS, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
+const { LIBRARY_FIELDS, withoutStaleCover, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo } = require('./shared/rules.mjs')
 
 const SUPPORTED = ['.epub', '.mobi', '.azw3', '.azw', '.kf8', '.prc', '.fb2', '.fbz', '.cbz', '.pdf']
@@ -67,9 +67,17 @@ protocol.registerSchemesAsPrivileged([{
 }])
 
 // ---------- persistence ----------
+// Files that exist but couldn't be read (still locked after the retries, no permission): the
+// app starts with the fallback, but writeJSON refuses to put it over the real file.
+const unreadable = new Set()
 const readJSON = async (file, fallback) => {
   let text
-  try { text = await fs.readFile(file, 'utf8') } catch { return fallback }
+  try { text = await files.readFile(file, 'utf8') } catch (e) {
+    if (e.code === 'ENOENT') return fallback
+    unreadable.add(file)
+    console.error(`${path.basename(file)} couldn't be read (${e.code ?? e.message}); it won't be written over`)
+    return fallback
+  }
   try { return JSON.parse(text) } catch (e) {
     // A damaged file (cut short by a power loss, say) is about to be written over with what's
     // left: keep it, so the reading positions, highlights and notes in it can still be recovered.
@@ -84,6 +92,8 @@ const writeJSON = (file, data) => {
   // serialize writes per file and coalesce bursts: calls made while a write is running
   // share one trailing write of the latest data. Temp file + rename so a crash never corrupts data.
   // The promise rejects if the write fails; saveJSON is for callers that only log that.
+  if (unreadable.has(file))
+    return Promise.reject(new Error(`${path.basename(file)} couldn’t be read, so it isn’t written over. Restart Simply Reader.`))
   let w = writers.get(file)
   if (!w) writers.set(file, w = { running: Promise.resolve(), next: null, data: null })
   w.data = data
@@ -110,7 +120,8 @@ const saveJSON = (file, data) => writeJSON(file, data).catch(logWriteError(file)
 // everything that reads the data folder waits for this first (see finishInterruptedRestore)
 let startup = null
 const ready = () => (startup ??= finishInterruptedRestore()
-  .catch(e => console.error('could not finish an interrupted restore', e)))
+  .catch(e => console.error('could not finish an interrupted restore', e))
+  .then(removeLeftovers))
 
 let library = null // { books: { [id]: entry } }
 let libraryLoad = null
@@ -159,7 +170,10 @@ async function storeBook(src) {
   src = path.resolve(src)
   if (isStored(src)) return src
   await fs.mkdir(BOOKS_DIR, { recursive: true })
-  const ext = path.extname(src), stem = path.basename(src, ext)
+  // Linux allows 255 bytes per name, and the copy is first written as "<name>.part": a long
+  // Cyrillic or Chinese title is shortened, as a restore does (Windows names stay as they are)
+  const base = ON_WINDOWS ? path.basename(src) : fitName(path.basename(src))
+  const ext = path.extname(base), stem = path.basename(base, ext)
   for (let n = 1; ; n++) {
     const name = n === 1 ? stem + ext : `${stem} (${n})${ext}`
     const dest = path.join(BOOKS_DIR, name)
@@ -210,25 +224,28 @@ async function relocateLegacyPaths() {
   }
   if (!moved.length) return
   await saveLibrary().catch(logWriteError(LIBRARY_FILE))
-  await loadStats()
-  for (const [from, to] of moved) {
-    if (stats.books[from] == null) continue
-    stats.books[to] = (stats.books[to] ?? 0) + stats.books[from]
-    delete stats.books[from]
-  }
-  await saveJSON(STATS_FILE, stats)
+  await moveBookStats(moved)
 }
 
 // library entries from before books were stored: copy the file in and re-key the entry
 async function migrateToStoredBooks() {
   let changed = false
+  const moved = [] // [old id, new id]: reading time follows the book
   for (const [id, b] of Object.entries(library.books ?? {})) {
     if (!b?.path || isStored(b.path) || !await exists(b.path)) continue
     try {
       const dest = await storeBook(b.path)
       const newId = bookId(dest)
+      if (newId === id) continue
       delete library.books[id]
-      if (library.books[newId]) continue // same book already in the library under its stored copy
+      changed = true
+      moved.push([id, newId])
+      const same = library.books[newId]
+      if (same) { // the same book is already in the library under its stored copy: keep one entry
+        mergeEntries(same, b)
+        if (b.cover?.includes(COVERS_ROUTE)) await fs.rm(path.join(COVERS_DIR, id + '.jpg'), { force: true }).catch(() => {})
+        continue
+      }
       b.originalPath = b.path
       b.path = dest
       b.id = newId
@@ -238,10 +255,41 @@ async function migrateToStoredBooks() {
         catch { delete b.cover; delete b.coverRes } // regenerated on the next start
       }
       library.books[newId] = b
-      changed = true
     } catch (e) { console.error('could not store', b.path, e) }
   }
-  if (changed) await saveLibrary().catch(logWriteError(LIBRARY_FILE))
+  if (!changed) return
+  await saveLibrary().catch(logWriteError(LIBRARY_FILE))
+  await moveBookStats(moved)
+}
+// stats.books follows a book whose id changed (its path did)
+async function moveBookStats(moved) {
+  if (!moved.length) return
+  await loadStats()
+  let changed = false
+  for (const [from, to] of moved) {
+    if (stats.books[from] == null) continue
+    stats.books[to] = (stats.books[to] ?? 0) + stats.books[from]
+    delete stats.books[from]
+    changed = true
+  }
+  if (changed) await saveJSON(STATS_FILE, stats)
+}
+// One book with two entries (a copy that failed once, then the same file imported again):
+// what the other entry holds is added to `into`, so no highlight, bookmark or position is lost.
+function mergeEntries(into, from) {
+  const union = (a, b, key) => {
+    const seen = new Set((a ?? []).map(x => x?.[key]))
+    return [...(a ?? []), ...(b ?? []).filter(x => x && !seen.has(x[key]))]
+  }
+  into.annotations = union(into.annotations, from.annotations, 'value')
+  into.bookmarks = union(into.bookmarks, from.bookmarks, 'cfi')
+  const colls = [...new Set([...(into.collections ?? []), ...(from.collections ?? [])])]
+  if (colls.length) into.collections = colls
+  if ((from.lastOpened ?? 0) > (into.lastOpened ?? 0)) // the position read last
+    for (const k of ['cfi', 'fraction', 'chapter', 'lastOpened']) if (k in from) into[k] = from[k]
+  into.finishedAt ??= from.finishedAt
+  if (!into.custom && from.custom) into.custom = from.custom
+  into.originalPath ??= from.path
 }
 
 // ---------- window ----------
@@ -318,8 +366,11 @@ const createWindow = async () => {
     }
   })
 
-  // a reload (after a restore) starts a page that isn't listening for 'open-files' yet
-  win.webContents.on('did-start-loading', () => { rendererListening = false })
+  // A reload (after a restore) starts a page that isn't listening for 'open-files' yet. Only
+  // the page itself counts: every book section is an iframe, and its loads must not reset this.
+  win.webContents.on('did-start-navigation', e => {
+    if (e.isMainFrame && !e.isSameDocument) rendererListening = false
+  })
   win.loadURL('app://reader/src/renderer/index.html')
 
   // development-only: run an external test driver script (never active in packaged builds)
@@ -491,14 +542,29 @@ ipcMain.handle('library-upsert', tracked(async (_e, p, data) => {
   // never create an entry for a file that isn't there (e.g. a late save for a book that a
   // restore has just replaced)
   if (!library.books[id] && !await exists(file)) throw new Error('File not found')
-  const prev = library.books[id] ?? { id, path: file, added: Date.now(), annotations: [], bookmarks: [] }
+  const existed = library.books[id]
+  let prev = existed ?? { id, path: file, added: Date.now(), annotations: [], bookmarks: [] }
+  if (!existed && storedFrom.has(pathKey(file))) prev.originalPath = storedFrom.get(pathKey(file)) // where the user's file was
+  data = withoutStaleCover(prev, data)
   // a new cover arrives as a JPEG data URL: store it as a file, keep only its URL
   if (typeof data.cover === 'string' && data.cover.startsWith('data:image/jpeg;base64,')) {
     await fs.mkdir(COVERS_DIR, { recursive: true })
-    // temp file + rename: a backup reading the old cover meanwhile still gets a whole file
+    // temp file + rename: a backup reading the old cover meanwhile still gets a whole file.
+    // Its own temp name: two saves of one book's cover at once mustn't write into one file.
     const coverFile = path.join(COVERS_DIR, id + '.jpg')
-    await fs.writeFile(coverFile + '.tmp', Buffer.from(data.cover.slice(data.cover.indexOf(',') + 1), 'base64'))
-    await files.rename(coverFile + '.tmp', coverFile)
+    const tmp = `${coverFile}.${crypto.randomBytes(4).toString('hex')}.tmp`
+    try {
+      await fs.writeFile(tmp, Buffer.from(data.cover.slice(data.cover.indexOf(',') + 1), 'base64'))
+      await files.rename(tmp, coverFile)
+    } catch (e) { await fs.rm(tmp, { force: true }).catch(() => {}); throw e }
+    // The book may have been removed (or a restore replaced the library) while the cover was
+    // written: putting `prev` back would bring a removed book back.
+    const now = library.books[id]
+    if (existed && now !== existed) {
+      if (!now) await fs.rm(coverFile, { force: true }).catch(() => {})
+      throw new Error('File not found')
+    }
+    if (!existed && now) prev = now // added meanwhile by another save
     data = { ...data, cover: `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}` }
   }
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = data[k]
@@ -711,7 +777,8 @@ const RESTORE_JOURNAL = path.join(DATA_DIR, 'restore-journal.json')
 const SWAPPED_DIRS = ['books', 'covers'] // BOOKS_DIR and COVERS_DIR
 const STAGED_JSON = ['library.json', 'stats.json', 'settings.json']
 const rmDir = dir => fs.rm(dir, { recursive: true, force: true, maxRetries: 3 })
-const writeFileAtomic = async (file, text) => { await fs.writeFile(file + '.tmp', text); await files.rename(file + '.tmp', file) }
+// flushed before the rename: after a power loss the journal is either whole or not there
+const writeFileAtomic = async (file, text) => { await fs.writeFile(file + '.tmp', text, { flush: true }); await files.rename(file + '.tmp', file) }
 const unchanged = e => new Error(`${e.code === 'ENOSPC' ? 'There isn’t enough free disk space to restore this backup'
   : String(e.message).replace(/\.$/, '')}. Your library wasn’t changed.`, { cause: e })
 
@@ -764,10 +831,11 @@ async function stageRestore(bk) {
     goals: bk.settings?.goals && typeof bk.settings.goals === 'object' ? cleanGoals(bk.settings.goals) : settings.goals,
     keep: [...keep].filter(n => !staged.has(n.toLowerCase())),
   }
-  // what the next start writes if the app stops before the restore is complete
-  await fs.writeFile(path.join(STAGING_DIR, 'library.json'), JSON.stringify(next.library))
-  await fs.writeFile(path.join(STAGING_DIR, 'stats.json'), JSON.stringify(next.stats))
-  await fs.writeFile(path.join(STAGING_DIR, 'settings.json'), JSON.stringify({ ...settings, reader: next.reader, goals: next.goals }))
+  // what the next start writes if the app stops before the restore is complete (on disk
+  // before the journal is written, so a journal always has them)
+  await fs.writeFile(path.join(STAGING_DIR, 'library.json'), JSON.stringify(next.library), { flush: true })
+  await fs.writeFile(path.join(STAGING_DIR, 'stats.json'), JSON.stringify(next.stats), { flush: true })
+  await fs.writeFile(path.join(STAGING_DIR, 'settings.json'), JSON.stringify({ ...settings, reader: next.reader, goals: next.goals }), { flush: true })
   return next
 }
 
@@ -807,8 +875,52 @@ async function swapBack(keep) {
 
 // Runs before anything reads the data folder: completes a restore that was interrupted
 // while it replaced the library, and removes what's left of one that never got that far.
+// The journal, or null when no restore was under way. A journal that exists but can't be
+// read means one was: deleting the folders then could lose the library's books, so anything
+// that can't be worked out throws, and the folders and the journal stay.
+async function readRestoreJournal() {
+  let text
+  try { text = await files.readFile(RESTORE_JOURNAL, 'utf8') } catch (e) {
+    if (e.code === 'ENOENT') return null
+    throw e
+  }
+  try {
+    const job = JSON.parse(text)
+    if (job && typeof job === 'object') return job
+  } catch {}
+  // Damaged (written before journals were flushed). The books it kept from this computer are
+  // the stored ones the new library lists: the staged library, or the live one once moved.
+  for (const file of [path.join(STAGING_DIR, 'library.json'), LIBRARY_FILE]) {
+    let lib
+    try { lib = JSON.parse(await files.readFile(file, 'utf8')) } catch { continue }
+    if (!lib?.books || typeof lib.books !== 'object') continue
+    console.error('restore journal damaged: completing the restore from', file)
+    return { keep: Object.values(lib.books).map(b => b?.path).filter(p => typeof p === 'string' && isStored(p)).map(p => path.basename(p)) }
+  }
+  throw new Error('the restore journal is damaged and no library was found to complete it')
+}
+
+// Temp files a quit or a crash cut short (a book being copied in, a safety copy being written,
+// a cover): only those from before this start, so nothing being written now is touched.
+const STARTED = Date.now()
+async function removeLeftovers() {
+  const sweep = async (dir, test) => {
+    for (const name of await fs.readdir(dir).catch(() => [])) {
+      if (!test(name)) continue
+      const p = path.join(dir, name)
+      const st = await fs.stat(p).catch(() => null)
+      if (st?.isFile() && st.mtimeMs < STARTED) await fs.rm(p, { force: true }).catch(() => {})
+    }
+  }
+  await Promise.all([
+    sweep(BOOKS_DIR, n => n.endsWith('.part')),
+    sweep(BACKUPS_DIR, n => /^Before restore .*\.zip\.part$/.test(n)),
+    sweep(COVERS_DIR, n => n.endsWith('.tmp')),
+  ]).catch(e => console.error('leftover temp files', e))
+}
+
 async function finishInterruptedRestore() {
-  const job = await readJSON(RESTORE_JOURNAL, null)
+  const job = await readRestoreJournal()
   if (job) {
     const keep = (Array.isArray(job.keep) ? job.keep : []).filter(n => typeof n === 'string' && n && n === path.basename(n))
     await swapInStaged(keep)
@@ -903,8 +1015,11 @@ async function autoBackup(force) {
     Object.assign(cfg, { lastAutoAt: Date.now(), lastAt: Date.now(), lastPath: r.path })
     delete cfg.lastError
     // keep only the newest automatic backups in that folder (never touches other files)
-    const old = (await fs.readdir(cfg.folder)).filter(n => AUTO_NAME.test(n)).sort().reverse().slice(AUTO_KEEP)
-    for (const n of old) await fs.rm(path.join(cfg.folder, n), { force: true })
+    const names = await fs.readdir(cfg.folder)
+    const old = names.filter(n => AUTO_NAME.test(n)).sort().reverse().slice(AUTO_KEEP)
+    // and what an automatic backup cut short by a quit left (this one is complete by now)
+    const cut = names.filter(n => n.endsWith('.part') && AUTO_NAME.test(n.slice(0, -5)))
+    for (const n of [...old, ...cut]) await fs.rm(path.join(cfg.folder, n), { force: true })
   } catch (e) {
     cfg.lastError = String(e?.message ?? e)
     console.error('automatic backup failed', e)
@@ -973,9 +1088,15 @@ ipcMain.handle('backup-show', async (_e, which) => {
 })
 
 // copy books into the library folder; returns the stored paths (the original if copying fails)
+// stored copy -> the user's file it was copied from, for the entry the first save creates
+const storedFrom = new Map()
 ipcMain.handle('store-books', (_e, paths) => Promise.all((Array.isArray(paths) ? paths : []).map(async p => {
   const file = assertBookPath(p)
-  try { return await storeBook(file) } catch (e) { console.error('could not store', file, e); return file }
+  try {
+    const dest = await storeBook(file)
+    if (pathKey(dest) !== pathKey(file)) storedFrom.set(pathKey(dest), file)
+    return dest
+  } catch (e) { console.error('could not store', file, e); return file }
 })))
 
 ipcMain.handle('book-id', (_e, p) => bookId(assertBookPath(p)))

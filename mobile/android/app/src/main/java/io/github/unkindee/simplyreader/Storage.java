@@ -53,7 +53,8 @@ final class Storage {
     static void writeAtomic(File dest, byte[] data) throws IOException {
         File dir = dest.getParentFile();
         if (dir != null && !dir.isDirectory() && !dir.mkdirs()) throw new IOException("Could not create " + dir.getName());
-        File tmp = new File(dir, dest.getName() + ".tmp");
+        // its own temp name: two writes of one file at once (a cover saved twice) mustn't share one
+        File tmp = new File(dir, dest.getName() + "." + Long.toHexString(System.nanoTime()) + Thread.currentThread().getId() + ".tmp");
         try (FileOutputStream out = new FileOutputStream(tmp)) {
             out.write(data);
             out.getFD().sync();

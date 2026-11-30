@@ -23,11 +23,13 @@ jobs:
     runs-on: ubuntu-latest
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
-      GH_TOKEN: ${{ github.token }}
+    # The write token is given only to the step that uploads: npm install scripts and the build
+    # never see it (and checkout doesn't leave it in .git/config).
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -51,6 +53,8 @@ jobs:
           if dpkg-deb -c dist/*.deb | grep -Ei '\.(epub|mobi|azw3?|fb2|cbz)$|library\.json'; then exit 1; fi
 
       - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
           files=$(ls *.AppImage *.deb *.rpm)

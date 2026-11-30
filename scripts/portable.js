@@ -60,11 +60,14 @@ VIAddVersionKey /LANG=1033 ProductVersion "${q(pkg.version)}"
 
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "WordFunc.nsh"
 
 !define ROOT "$LOCALAPPDATA\\Simply Reader Portable"
 !define EXE "${EXE}"
 
-; removes the folders of other versions; one whose app is running can't lose its exe, and is kept
+; removes the folders of older versions; one whose app is running can't lose its exe, and is
+; kept. Newer ones stay: someone using two portable versions in turn would otherwise unpack
+; each one again at every start.
 Function RemoveOtherVersions
   FindFirst $0 $1 "\${ROOT}\\*.*"
   \${DoWhile} $1 != ""
@@ -72,9 +75,12 @@ Function RemoveOtherVersions
     \${AndIf} $1 != ".."
     \${AndIf} $1 != "${q(pkg.version)}"
     \${AndIf} \${FileExists} "\${ROOT}\\$1\\*.*"
-      Delete "\${ROOT}\\$1\\\${EXE}"
-      \${IfNot} \${FileExists} "\${ROOT}\\$1\\\${EXE}"
-        RMDir /r "\${ROOT}\\$1"
+      \${VersionCompare} "$1" "${q(pkg.version)}" $R0
+      \${If} $R0 == 2
+        Delete "\${ROOT}\\$1\\\${EXE}"
+        \${IfNot} \${FileExists} "\${ROOT}\\$1\\\${EXE}"
+          RMDir /r "\${ROOT}\\$1"
+        \${EndIf}
       \${EndIf}
     \${EndIf}
     FindNext $0 $1

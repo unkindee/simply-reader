@@ -52,6 +52,9 @@ export class FixedLayout extends HTMLElement {
     // (Simply Reader patch) the spread a turn is loading: #index changes only once it's shown,
     // so quick turns count from here and add up instead of repeating or undoing each other
     #target = -1
+    // (Simply Reader patch) the page of #target a turn is loading, so quick turns on a single
+    // page (portrait) go through both pages of a spread instead of skipping one
+    #targetSide
     #prepareTimer
     constructor() {
         super()
@@ -345,13 +348,21 @@ export class FixedLayout extends HTMLElement {
         if (index === this.#index) {
             this.#gen++ // a turn still loading is dropped: this spread stays
             this.#target = index
-            this.#render(side)
+            // (Simply Reader patch) the other page of the spread shown: remember it (a resize
+            // re-renders #side) and report the move (page number, Back)
+            const shown = side ? this.#sideOf({ left: this.#left, right: this.#right, center: this.#center }, side) : this.#side
+            this.#targetSide = shown
+            const moved = shown !== this.#side
+            this.#side = shown
+            this.#render()
+            if (moved) this.#reportLocation(reason)
             return
         }
         // (Simply Reader patch) the new pages are loaded and drawn before they replace the old
         // ones, and the move is reported once they're on screen; a newer turn wins
         const gen = ++this.#gen
         this.#target = index
+        this.#targetSide = this.#sideIn(index, side)
         let entry
         try {
             entry = await this.#prepare(index)
@@ -388,13 +399,37 @@ export class FixedLayout extends HTMLElement {
     #turning() {
         return this.#target !== -1 && this.#target !== this.#index
     }
+    // (Simply Reader patch) the side a spread shows for `side`, from its sections (as #sideOf
+    // does from its frames), and its pages in reading order
+    #sideIn(index, side) {
+        const spread = this.#spreads[index]
+        return !spread ? side : spread.center ? 'center' : !spread.left ? 'right' : !spread.right ? 'left' : side
+    }
+    #pagesOf(index) {
+        const spread = this.#spreads[index]
+        if (!spread) return []
+        if (spread.center) return ['center']
+        return (this.rtl ? ['right', 'left'] : ['left', 'right']).filter(s => spread[s])
+    }
+    // while a turn loads, the next (dir 1) or previous (-1) page counts from the one it loads:
+    // in portrait that's first the spread's other page, if it has one
+    #turnFromTarget(dir) {
+        if (this.#portrait) {
+            const pages = this.#pagesOf(this.#target), i = pages.indexOf(this.#targetSide)
+            const other = pages[i + dir]
+            if (i >= 0 && other) return this.goToSpread(this.#target, other, 'page')
+        }
+        return dir > 0
+            ? this.goToSpread(this.#target + 1, this.rtl ? 'right' : 'left', 'page')
+            : this.goToSpread(this.#target - 1, this.rtl ? 'left' : 'right', 'page')
+    }
     async next() {
-        if (this.#turning()) return this.goToSpread(this.#target + 1, this.rtl ? 'right' : 'left', 'page')
+        if (this.#turning()) return this.#turnFromTarget(1)
         const s = this.rtl ? this.#goLeft() : this.#goRight()
         if (!s) return this.goToSpread(this.#index + 1, this.rtl ? 'right' : 'left', 'page')
     }
     async prev() {
-        if (this.#turning()) return this.goToSpread(this.#target - 1, this.rtl ? 'left' : 'right', 'page')
+        if (this.#turning()) return this.#turnFromTarget(-1)
         const s = this.rtl ? this.#goRight() : this.#goLeft()
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }

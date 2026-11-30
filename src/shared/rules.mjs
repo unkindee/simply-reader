@@ -20,7 +20,15 @@ export const LIBRARY_FIELDS = ['title', 'author', 'custom', 'customCover', 'coll
 
 // reading goals: minutes a day and books a year (null = no goal)
 const goalNum = (v, max) => Number.isInteger(v) && v >= 1 && v <= max ? v : null
-export const cleanGoals = g => ({ dailyMinutes: goalNum(g?.dailyMinutes, 1440), yearBooks: goalNum(g?.yearBooks, 1000) })
+// A cover the user chose is replaced only by a save that also says whether the cover is custom
+// (Edit details). The book's own cover, made in the background, never overwrites it.
+export const withoutStaleCover = (prev, data) => {
+  if (!prev?.customCover || !('cover' in data) || 'customCover' in data) return data
+  const { cover, coverRes, ...rest } = data
+  return rest
+}
+
+export const cleanGoals =g => ({ dailyMinutes: goalNum(g?.dailyMinutes, 1440), yearBooks: goalNum(g?.yearBooks, 1000) })
 
 // One stats.add call, clamped (at most 6 hours and 10,000 pages); null when there's nothing to add
 export function cleanStatsAdd(add) {

@@ -45,12 +45,16 @@ final class Net {
         Pattern hops = image ? IMAGE_REDIRECT_HOSTS : JSON_HOSTS;
         long max = image ? 20L * 1024 * 1024 : 5L * 1024 * 1024;
         URL u = new URL(url);
+        // 20 s in all, as on desktop: across redirects, and for a response that trickles in
+        long deadline = System.currentTimeMillis() + 20000;
         for (int hop = 0; hop < 6; hop++) {
+            int left = (int) (deadline - System.currentTimeMillis());
+            if (left <= 0) throw new IOException("The request took too long");
             HttpURLConnection c = (HttpURLConnection) u.openConnection();
             try {
                 c.setInstanceFollowRedirects(false);
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(20000);
+                c.setConnectTimeout(Math.min(15000, left));
+                c.setReadTimeout(left);
                 c.setRequestProperty("User-Agent", UA);
                 c.setRequestProperty("Api-User-Agent", UA);
                 c.setRequestProperty("Accept", image ? "image/*" : "application/json");
@@ -78,6 +82,7 @@ final class Net {
                         while ((n = in.read(buf)) > 0) {
                             total += n;
                             if (total > max) throw new IOException("Response too large");
+                            if (System.currentTimeMillis() > deadline) throw new IOException("The request took too long");
                             out.write(buf, 0, n);
                         }
                         r.body = out.toByteArray();
