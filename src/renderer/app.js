@@ -2113,6 +2113,7 @@ async function importPaths(paths) {
     } catch (e) {
       console.error(p, e)
       failed++
+      discardStored(p)
     }
   }
   hideLoading()
@@ -2121,6 +2122,10 @@ async function importPaths(paths) {
   toast([`Added ${plural(ok, 'book')}`, skipped && `${skipped} already in library`, failed && `${failed} couldn't be read`]
     .filter(Boolean).join(' · '), failed ? 'error' : '')
 }
+
+// A file copied into the library that then couldn't be opened leaves no entry: its copy is
+// deleted (main and the Android adapter keep it if an entry refers to it)
+const discardStored = p => api.discardStored?.(p).catch(e => console.warn('stored copy not removed', p, e))
 
 // copy books into the library's own folder so they don't depend on where they came from
 async function storePaths(paths) {
@@ -2244,6 +2249,7 @@ async function openBookNow(path) {
     const shown = book && view?.book === book // then closeBookNow destroys it
     await closeBookNow()
     if (!shown) try { book?.destroy?.() } catch {}
+    discardStored(path)
     showView('library')
     const msg = /not supported/i.test(e.message) ? 'This file type is not supported'
       : /drm|encrypt/i.test(e.message) ? 'This book is DRM-protected and cannot be opened'

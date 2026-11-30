@@ -1099,6 +1099,21 @@ ipcMain.handle('store-books', (_e, paths) => Promise.all((Array.isArray(paths) ?
   } catch (e) { console.error('could not store', file, e); return file }
 })))
 
+// A copy stored for a file that then couldn't be opened (not a book after all, damaged): no
+// entry refers to it, and nothing would ever delete it. Only a stored copy, after a running
+// backup, and only if no entry has meanwhile been made for it.
+ipcMain.handle('discard-stored', tracked(async (_e, p) => {
+  const file = assertBookPath(p)
+  if (!isStored(file)) return false
+  return exclusive(async () => {
+    await loadLibrary()
+    if (Object.values(library.books ?? {}).some(b => b?.path && pathKey(b.path) === pathKey(file))) return false
+    await fs.rm(file, { force: true })
+    storedFrom.delete(pathKey(file))
+    return true
+  })
+}))
+
 ipcMain.handle('book-id', (_e, p) => bookId(assertBookPath(p)))
 
 ipcMain.handle('settings-get', async () => (await loadSettings()).reader ?? {})

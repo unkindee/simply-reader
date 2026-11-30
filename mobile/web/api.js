@@ -586,6 +586,14 @@ window.api = {
   library: { get: libraryGet, upsert: libraryUpsert, remove: libraryRemove },
   bookId: async ref => bookId((refName(ref), ref)),
   storeBooks: async refs => (Array.isArray(refs) ? refs : []).map(ref => (refName(ref), ref)), // already stored when picked
+  // a book copied in that couldn't be opened (as on desktop: only if no entry refers to it)
+  discardStored: ref => exclusive(async () => {
+    if (!isRef(ref)) return false
+    await loadLibrary()
+    if (Object.values(library.books).some(b => b?.path === ref)) return false
+    await removePath(bookFile(ref))
+    return true
+  }),
   chooseImage,
   backup: {
     info: async () => {

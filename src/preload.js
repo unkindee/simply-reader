@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('api', {
   },
   bookId: p => ipcRenderer.invoke('book-id', p),
   storeBooks: paths => ipcRenderer.invoke('store-books', paths),
+  discardStored: p => ipcRenderer.invoke('discard-stored', p),
   chooseImage: () => ipcRenderer.invoke('choose-image'),
   backup: {
     info: () => ipcRenderer.invoke('backup-info'),
