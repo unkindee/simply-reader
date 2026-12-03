@@ -15,6 +15,7 @@ A calm, fast desktop e-book reader for Windows and Linux (Fedora, Linux Mint and
   - [Highlights, notes and bookmarks](#highlights-notes-and-bookmarks)
   - [Reading stats and goals](#reading-stats-and-goals)
   - [Backup and restore](#backup-and-restore)
+  - [Sync between devices](#sync-between-devices)
   - [PDFs and comics](#pdfs-and-comics)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Where your data lives](#where-your-data-lives)
@@ -159,6 +160,16 @@ The box button in the header opens **Backup & restore**:
 - **Restore** replaces your library with a backup. Your current library is saved first, so a restore can always be undone.
 - **New computer or empty library?** Click **Restore a backup** on the empty-library screen (or the backup button in the header) to bring everything back in one step.
 
+### Sync between devices
+
+The arrows button in the header opens **Sync**. Sync uses a Dropbox app of your own: create one at dropbox.com/developers/apps (Scoped access, App folder, the `files.metadata.read`, `files.content.read`, `files.content.write` and `account_info.read` permissions, and the redirect URI `http://localhost:53682/`), then paste its app key into the Sync dialog on each device. Connect each device (computer, tablet, phone) to the same Dropbox account, and they keep the same library:
+
+- Books added on one device appear on the others; a book removed on one is removed everywhere (removing many at once asks first).
+- Reading positions, highlights, notes, bookmarks, collections, edited details and custom covers follow you. If you read further on another device while a book is open, a note offers to go there.
+- Reading stats and goals count every device's reading, once.
+- One device is the **main device** (a computer, by default): when two devices change the same thing before they sync, its version is kept.
+- Simply Reader only sees its own folder in your Dropbox (**Apps › <your app's name>**). Disconnecting keeps everything on the device.
+
 ### PDFs and comics
 
 - PDFs use Mozilla's pdf.js:
@@ -221,6 +232,7 @@ Everything is in one folder: `%APPDATA%\Simply Reader\` on Windows, `~/.config/S
 | `books\` | The copies of your books |
 | `covers\` | Cover images |
 | `backups\` | Copies saved automatically before each restore |
+| `sync.json`, `sync-cache.json` | Sync settings and what the other devices last sent (only when sync is on; the Dropbox sign-in is stored encrypted) |
 
 A backup made on Windows restores on Linux, and the other way round.
 
@@ -230,10 +242,11 @@ DRM-protected Kindle and Adobe books can't be opened; only DRM-free files work.
 
 ## Privacy
 
-Simply Reader works offline. The window that shows your books has no network access at all. Only two features go online, and only when you use them:
+Simply Reader works offline. The window that shows your books has no network access at all. Only three features go online, and only when you use them:
 
 - **Look up** sends the selected word to Wiktionary and Wikipedia.
 - **Edit details → Find online** sends the title and author to Apple Books and Open Library.
+- **Sync**, once you connect it, sends your books and library to your own Dropbox (its app folder only).
 
 ## Run from source
 

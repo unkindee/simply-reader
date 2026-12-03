@@ -9,6 +9,7 @@ import {
   LIBRARY_FIELDS, withoutStaleCover, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo,
 } from '../shared/rules.mjs'
+import { createSync, stampChanges, ownStatsByHash, totalStats, pkcePair, authorizeURL, validAppKey, DROPBOX_APP_KEY } from '../shared/sync.mjs'
 
 const Cap = window.Capacitor
 const SR = Cap.registerPlugin('SimplyReader')
@@ -140,7 +141,7 @@ async function libraryGet() {
 
 async function libraryUpsert(ref, data) {
   const name = refName(ref)
-  await loadLibrary()
+  await Promise.all([loadLibrary(), loadSyncState()])
   const id = await bookId(ref)
   // never create an entry for a file that isn't there
   if (!library.books[id] && !await exists('books/' + name)) throw new Error('File not found')
@@ -150,21 +151,31 @@ async function libraryUpsert(ref, data) {
     await SR.writeBase64({ path: `covers/${id}.jpg`, data: data.cover.slice(data.cover.indexOf(',') + 1) })
     data.cover = `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}`
   } else if (typeof data.cover === 'string') data.cover = storedCover(data.cover, await coverBase())
+  const before = library.books[id] === prev ? { ...prev } : null // null: a new entry
   // copies, as IPC would make: the window keeps changing its own objects
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = structuredClone(data[k])
   prev.path = ref
+  stampChanges(before, prev, data, syncEngine.ctx()) // what the user changed, for sync
   library.books[id] = prev
   await saveLibrary() // rejects if it couldn't be saved, so the window keeps the change pending
+  syncEngine.changed()
   return forWindow(prev)
 }
 
 async function libraryRemove(id) {
-  await loadLibrary()
+  await Promise.all([loadLibrary(), loadSyncState()])
+  // every device removes it too: sync needs the book's content hash, read before the file goes
+  if (syncState.connected && library.books[id] && !library.books[id].hash) await syncHost.describe(library.books[id]).catch(() => {})
   const removed = library.books[id]
   delete library.books[id]
   try { await saveLibrary() } catch (e) {
     if (removed) library.books[id] = removed
     throw e
+  }
+  if (removed?.hash) {
+    syncEngine.noteRemoved(removed)
+    await saveSyncState().catch(console.error)
+    syncEngine.changed()
   }
   // As on desktop: after a backup reading these files, and only if the book is still gone
   // (the same file may have been added again meanwhile, under the same ref and id)
@@ -210,7 +221,7 @@ async function chooseImage() {
 async function statsAdd(add) {
   await loadStats()
   const a = cleanStatsAdd(add)
-  if (!a || !applyStatsAdd(stats, a)) return structuredClone(stats)
+  if (!a || !applyStatsAdd(stats, a)) return statsForWindow()
   try {
     await writeJSON('stats.json', stats)
   } catch (e) {
@@ -220,7 +231,7 @@ async function statsAdd(add) {
     if (a.bookId && stats.books[a.bookId] != null) stats.books[a.bookId] = Math.max(0, stats.books[a.bookId] - a.ms)
     throw e
   }
-  return structuredClone(stats)
+  return statsForWindow()
 }
 
 // ---------------------------------------------------------------- network (native, fixed hosts)
@@ -554,6 +565,153 @@ async function exportSafetyCopy() {
   await SR.saveDocument({ path: `${SAFETY_DIR}/${name}`, root: 'files', name, mime: 'application/zip' })
 }
 
+// ---------------------------------------------------------------- sync between devices (Dropbox)
+// The engine is shared with desktop (src/shared/sync.mjs); this gives it the library, the files
+// and the network (SyncNet.java: Dropbox's API hosts only). Sign-in: Dropbox's page opens in the
+// browser and shows a code, which the user pastes back.
+const SYNC_TMP = 'sync-tmp'
+let syncState = null, syncStateLoad = null, syncCache = null, openRef = null
+const syncListeners = []
+const loadSyncState = () => (syncStateLoad ??= ready().then(() => readJSON('sync.json', {})).then(async s => {
+  syncState = s && typeof s === 'object' ? s : {}
+  if (!/^[0-9a-f]{16}$/.test(syncState.deviceId ?? '')) {
+    syncState.deviceId = hex(crypto.getRandomValues(new Uint8Array(8)))
+    syncState.deviceName ??= (await info()).model || 'Android'
+    syncState.primary ??= false // the computer is the main device
+    await writeJSON('sync.json', syncState).catch(console.error)
+  }
+  return syncState
+}))
+const saveSyncState = () => writeJSON('sync.json', syncState)
+const syncHost = {
+  platform: 'android',
+  // not in the code: the user pastes it once per device (sync.json appKey)
+  appKey: () => syncState?.appKey || DROPBOX_APP_KEY || '',
+  http: async ({ url, headers, body, bodyFile, saveTo, timeout }) => SR.dropbox({
+    url, headers: headers ?? {}, body: body == null ? undefined : String(body),
+    bodyFile: bodyFile ? { path: bodyFile.ref, offset: bodyFile.offset, length: bodyFile.length } : undefined,
+    saveTo: saveTo ?? undefined, timeout: timeout ?? 60000,
+  }),
+  getRefresh: async () => (await SR.secretGet({ name: 'dropbox' })).value ?? null,
+  setRefresh: t => SR.secretSet({ name: 'dropbox', value: t ?? undefined }),
+  me: () => syncState.deviceId,
+  primary: () => !!syncState.primary,
+  now: () => Date.now(),
+  state: () => syncState,
+  saveState: () => saveSyncState(),
+  cache: async () => (syncCache ??= await readJSON('sync-cache.json', null).then(c => c?.files ? c : { files: {}, revs: {} })),
+  saveCache: () => writeJSON('sync-cache.json', syncCache),
+  library: () => loadLibrary(),
+  saveLibrary: () => saveLibrary(),
+  async describe(e) {
+    if (!isRef(e.path)) return false
+    const st = await SR.stat({ path: bookFile(e.path) })
+    if (!st.exists) return false
+    const name = refName(e.path)
+    let changed = false
+    if (!e.hash || e.size !== st.size) { e.hash = (await SR.hashFile({ path: bookFile(e.path) })).sha256; changed = true }
+    if (e.storedName !== name || e.size !== st.size) { e.storedName = name; e.size = st.size; changed = true }
+    return changed
+  },
+  ownStats: () => ownStatsByHash(stats, library),
+  bookRef: async e => isRef(e.path) && await exists(bookFile(e.path)) ? bookFile(e.path) : null,
+  coverRef: async e => {
+    const st = await SR.stat({ path: `covers/${e.id}.jpg` })
+    return st.exists ? { ref: `covers/${e.id}.jpg`, size: st.size } : null
+  },
+  tempRef: async name => `${SYNC_TMP}/${hex(crypto.getRandomValues(new Uint8Array(6)))}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`,
+  async placeBook(tmp, name, hash) {
+    if ((await SR.hashFile({ path: tmp })).sha256 !== hash) { await removePath(tmp); return null }
+    const base = fitName(portableName(name))
+    if (!isSupportedName(base)) { await removePath(tmp); return null }
+    const taken = new Set((await listDir('books')).map(n => n.toLowerCase()))
+    let fileName = base
+    for (let n = 2; taken.has(fileName.toLowerCase()); n++) fileName = numbered(base, n)
+    await SR.rename({ from: tmp, to: `books/${fileName}` })
+    return 'sr-book:' + fileName
+  },
+  async addEntry(ref, fields) {
+    const id = await bookId(ref)
+    if (library.books[id]) return library.books[id]
+    const size = (await SR.stat({ path: bookFile(ref) })).size
+    return (library.books[id] = { id, path: ref, ...fields, storedName: refName(ref), size })
+  },
+  async removeEntry(e) {
+    if (library.books[e.id] !== e) return
+    delete library.books[e.id]
+    await saveLibrary()
+    await exclusive(async () => {
+      if (library.books[e.id]) return
+      if (isRef(e.path) && !Object.values(library.books).some(b => b.path === e.path)) await removePath(bookFile(e.path)).catch(console.error)
+      await removePath(`covers/${e.id}.jpg`).catch(console.error)
+    })
+  },
+  async writeCover(e, tmp) {
+    await SR.rename({ from: tmp, to: `covers/${e.id}.jpg` })
+    e.cover = `app://reader${COVERS_ROUTE}${e.id}.jpg?v=${Date.now()}`
+    e.customCover = true
+  },
+  isOpen: e => !!openRef && openRef === e.path,
+  async setGoals(g) { await loadSettings(); settings.goals = cleanGoals(g); await saveSettings() },
+  emit: ev => { for (const cb of syncListeners) try { cb(ev) } catch (e) { console.error(e) } },
+}
+const syncEngine = createSync(syncHost)
+let pendingAuth = null
+const startSync = async () => {
+  await Promise.all([loadSyncState(), loadLibrary(), loadStats(), loadSettings()])
+  await removePath(SYNC_TMP).catch(() => {})
+  syncEngine.start()
+  App.addListener('resume', () => { if (syncState.connected) syncEngine.now() })
+  // Android may stop the app any time after it leaves the screen: send this device's last page
+  App.addListener('pause', () => { if (syncState.connected) setTimeout(() => syncEngine.now(), 300) })
+}
+const statsForWindow = async () => {
+  await Promise.all([loadStats(), loadLibrary(), loadSyncState()])
+  if (!syncState.others || !Object.keys(syncState.others).length) return structuredClone(stats)
+  const idByHash = new Map(Object.values(library.books).filter(b => b.hash).map(b => [b.hash, b.id]))
+  return totalStats(stats, syncState.others, idByHash)
+}
+const syncApi = {
+  info: async () => { await loadSyncState(); return syncEngine.status() },
+  async connect() {
+    await loadSyncState()
+    if (!syncHost.appKey()) throw new Error('Paste the Dropbox app key first.')
+    pendingAuth = await pkcePair()
+    await SR.openSignIn({ url: authorizeURL({ appKey: syncHost.appKey(), challenge: pendingAuth.challenge }) })
+    return { needCode: true }
+  },
+  async submitCode(code) {
+    if (!pendingAuth) throw new Error('Start again with “Connect Dropbox”.')
+    await syncEngine.connect({ code, verifier: pendingAuth.verifier })
+    pendingAuth = null
+    return { connected: true }
+  },
+  cancel: async () => { pendingAuth = null },
+  disconnect: async opts => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() },
+  now: async wait => { await syncEngine.now(typeof wait === 'number' ? wait : 0); return syncEngine.status() },
+  async set(o = {}) {
+    await loadSyncState()
+    if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
+    if (typeof o.primary === 'boolean') syncState.primary = o.primary
+    if ('appKey' in o) {
+      if (syncState.connected) throw new Error('Disconnect first to change the app key.')
+      if (o.appKey && !validAppKey(o.appKey)) throw new Error('That doesn’t look like a Dropbox app key.')
+      if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey
+    }
+    delete syncState.lastPushed
+    await saveSyncState()
+    syncEngine.changed()
+    return syncEngine.status()
+  },
+  reading: async ref => {
+    const was = openRef
+    openRef = isRef(ref) ? ref : null
+    if (was && !openRef) syncEngine.changed()
+  },
+  answerRemoval: ok => syncEngine.answerRemoval(!!ok),
+  onEvent: cb => { syncListeners.push(cb) },
+}
+
 // ---------------------------------------------------------------- window
 let immersive = false
 async function setFullscreen(on) {
@@ -607,10 +765,18 @@ window.api = {
     setPrefs: async p => setPrefs(p),
     show: async which => { if (which === 'safety') await exportSafetyCopy() },
   },
-  stats: { get: async () => structuredClone(await loadStats()), add: statsAdd },
+  stats: { get: statsForWindow, add: statsAdd },
   goals: {
     get: async () => cleanGoals((await loadSettings()).goals),
-    set: async g => { await loadSettings(); settings.goals = cleanGoals(g); await saveSettings(); return settings.goals },
+    set: async g => {
+      await Promise.all([loadSettings(), loadSyncState()])
+      settings.goals = cleanGoals(g)
+      await saveSettings()
+      syncEngine.noteGoals(settings.goals)
+      await saveSyncState().catch(console.error)
+      syncEngine.changed()
+      return settings.goals
+    },
   },
   searchBookInfo: opts => searchBookInfo(opts, fetchJSON),
   fetchCoverImage,
@@ -640,7 +806,9 @@ window.api = {
   setChrome: ({ bg, dark }) => SR.setChrome({ bg, dark }).catch(() => {}),
   keepAwake: on => SR.setKeepAwake({ on: !!on }).catch(() => {}),
   ready: () => SR.ready().catch(() => {}), // the splash screen can go (MainActivity)
+  sync: syncApi,
 }
+startSync().catch(e => console.error('sync', e))
 
 // test hooks for the debug build (driven over the DevTools protocol; harmless otherwise)
 window.__srAndroid = { info: () => info(), webViewTooOld, showWebViewTooOld }

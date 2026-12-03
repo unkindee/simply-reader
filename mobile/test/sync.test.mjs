@@ -1,0 +1,221 @@
+// The sync engine (src/shared/sync.mjs) with simulated devices that share a fake Dropbox
+// (scripts/fake-dropbox.mjs): each device has its own library, files and state, kept the way
+// desktop main keeps them. Run with: npm test
+import { test, before } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import crypto from 'node:crypto'
+import { pickRec, totalStats } from '../../src/shared/sync.mjs'
+import { fakeDropbox } from '../../scripts/fake-dropbox.mjs'
+import { TMP, tick, sha, device, clock } from './sync-device.mjs'
+let dropbox, pc, tab
+before(() => {
+  dropbox = fakeDropbox(path.join(TMP, 'dropbox'))
+  pc = device('PC', { primary: true, dropbox })
+  tab = device('Tablet', { primary: false, dropbox })
+})
+
+test('pickRec: newest wins; the main device wins a conflict; a change made after seeing it wins', () => {
+  const P = { at: 100, by: 'pc', pri: 1 }
+  assert.equal(pickRec([P, { at: 200, by: 't', base: 50 }]), P, 'tablet had not seen the PC change: PC wins')
+  const T = { at: 200, by: 't', base: 150 }
+  assert.equal(pickRec([P, T]), T, 'tablet had seen it: newest wins')
+  const skewed = { at: 90, by: 't', base: 120 } // tablet clock behind, but it saw the PC change
+  assert.equal(pickRec([P, skewed]), skewed)
+  assert.equal(pickRec([{ at: 0, by: 'pc', pri: 1 }, { at: 0, by: 't', base: 0 }]).by, 'pc', 'legacy tie: main device')
+  assert.equal(pickRec([{ at: 5, by: 'a', base: 0 }, { at: 7, by: 'b', base: 0 }]).by, 'b', 'no main device: newest')
+})
+
+test('books and positions go from the PC to the tablet', async () => {
+  const a = pc.addBook('Alpha.epub', 'alpha book contents')
+  pc.addBook('Beta.epub', 'beta book contents, longer')
+  pc.read(a.id, 0.25)
+  pc.stats.days['2026-12-01'] = { ms: 600000, pages: 20 }
+  pc.stats.books[a.id] = 600000
+  await pc.connect()
+  assert.ok(fs.existsSync(path.join(TMP, 'dropbox', 'v1', 'books', sha('alpha book contents') + '.epub')), 'book uploaded')
+  await tab.connect()
+  const ta = tab.byTitle('Alpha')
+  assert.ok(ta && tab.byTitle('Beta'), 'both books on the tablet')
+  assert.equal(fs.readFileSync(ta.path, 'utf8'), 'alpha book contents')
+  assert.equal(ta.fraction, 0.25)
+  assert.equal(path.basename(ta.path), 'Alpha.epub')
+  const total = totalStats(tab.stats, tab.state.others, new Map(Object.values(tab.lib.books).map(b => [b.hash, b.id])))
+  assert.equal(total.days['2026-12-01'].ms, 600000, 'PC reading time shows on the tablet')
+  assert.equal(total.books[ta.id], 600000)
+})
+
+test('reading on the tablet moves the PC to the newer page; the open book is told', async () => {
+  const ta = tab.byTitle('Alpha'), pa = pc.byTitle('Alpha')
+  tab.read(ta.id, 0.5)
+  await tab.sync()
+  pc.open = pa.id
+  await pc.sync()
+  assert.equal(pc.byTitle('Alpha').fraction, 0.5)
+  const ev = pc.events.filter(e => e.type === 'library').pop()
+  assert.equal(ev.moved?.[0]?.id, pa.id)
+  assert.equal(ev.moved[0].device, 'Tablet')
+  pc.open = null
+  // and back: the PC reads further, the tablet follows
+  pc.read(pa.id, 0.6)
+  await pc.sync(); await tab.sync()
+  assert.equal(tab.byTitle('Alpha').fraction, 0.6)
+})
+
+test('a conflict (both read the same book before syncing) goes to the PC', async () => {
+  const pb = pc.byTitle('Beta'), tb = tab.byTitle('Beta')
+  pc.read(pb.id, 0.3)
+  tab.read(tb.id, 0.9) // later, but the tablet hasn't seen the PC's page
+  await tab.sync(); await pc.sync(); await tab.sync()
+  assert.equal(pc.byTitle('Beta').fraction, 0.3)
+  assert.equal(tab.byTitle('Beta').fraction, 0.3)
+})
+
+test('highlights and bookmarks merge; a deletion stays deleted', async () => {
+  const pa = pc.byTitle('Alpha'), ta = tab.byTitle('Alpha')
+  tick(); pc.upsert(pa.id, { annotations: [{ value: 'epubcfi(/6/2!/4/2,/1:0,/1:5)', color: 'yellow', text: 'one', created: clock, fraction: 0.1 }] })
+  tick(); tab.upsert(ta.id, { annotations: [{ value: 'epubcfi(/6/4!/4/2,/1:0,/1:5)', color: 'green', text: 'two', created: clock, fraction: 0.2 }], bookmarks: [{ cfi: 'epubcfi(/6/4!/4)', created: clock }] })
+  await pc.sync(); await tab.sync(); await pc.sync()
+  assert.deepEqual(pc.byTitle('Alpha').annotations.map(a => a.text).sort(), ['one', 'two'])
+  assert.deepEqual(tab.byTitle('Alpha').annotations.map(a => a.text).sort(), ['one', 'two'])
+  assert.equal(pc.byTitle('Alpha').bookmarks.length, 1)
+  // the tablet deletes "one" (made on the PC) and edits "two"'s note
+  const list = tab.byTitle('Alpha').annotations.filter(a => a.text !== 'one').map(a => ({ ...a, note: 'a note' }))
+  tick(); tab.upsert(ta.id, { annotations: list })
+  await tab.sync(); await pc.sync(); await tab.sync()
+  assert.deepEqual(pc.byTitle('Alpha').annotations.map(a => [a.text, a.note]), [['two', 'a note']])
+  assert.deepEqual(tab.byTitle('Alpha').annotations.map(a => a.text), ['two'])
+})
+
+test('collections, edited details and finished dates follow', async () => {
+  const pb = pc.byTitle('Beta')
+  tick(); pc.upsert(pb.id, { collections: ['Fiction'], custom: { title: 'Beta, revised' }, title: 'Beta, revised' })
+  await pc.sync(); await tab.sync()
+  const tb = tab.byTitle('Beta, revised')
+  assert.ok(tb, 'title edit arrived')
+  assert.deepEqual(tb.collections, ['Fiction'])
+})
+
+test('a removal on the tablet removes the book on the PC and from Dropbox', async () => {
+  const tb = tab.byTitle('Beta, revised')
+  const file = pc.byTitle('Beta, revised').path
+  tab.remove(tb.id)
+  await tab.sync(); await pc.sync()
+  assert.equal(pc.byTitle('Beta, revised'), undefined)
+  assert.ok(!fs.existsSync(file), 'stored copy deleted')
+  assert.ok(!fs.existsSync(path.join(TMP, 'dropbox', 'v1', 'books', sha('beta book contents, longer') + '.epub')))
+  // the open book waits until it's closed
+  const pa = pc.byTitle('Alpha')
+  pc.open = pa.id
+  tab.remove(tab.byTitle('Alpha').id)
+  await tab.sync(); await pc.sync()
+  assert.ok(pc.byTitle('Alpha'), 'kept while open')
+  pc.open = null
+  await pc.sync()
+  assert.equal(pc.byTitle('Alpha'), undefined)
+})
+
+test('adding the same book again brings it back everywhere', async () => {
+  tick()
+  pc.addBook('Alpha.epub', 'alpha book contents')
+  await pc.sync(); await tab.sync()
+  assert.ok(tab.byTitle('Alpha'), 're-added on the tablet')
+})
+
+test('many removals at once wait for the user', async () => {
+  for (let i = 0; i < 7; i++) pc.addBook(`Book ${i}.epub`, `contents ${i}`)
+  await pc.sync(); await tab.sync()
+  assert.ok(tab.byTitle('Book 6'))
+  for (let i = 0; i < 7; i++) pc.remove(pc.byTitle(`Book ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  assert.ok(tab.byTitle('Book 0'), 'not removed yet')
+  const ask = tab.events.find(e => e.type === 'confirm-removal')
+  assert.equal(ask?.books.length, 7)
+  assert.deepEqual(ask.devices, ['PC'])
+  await tab.engine.answerRemoval(false) // keep them: they come back on the PC
+  await pc.sync()
+  assert.ok(pc.byTitle('Book 3'), 'kept books came back on the PC')
+  for (let i = 0; i < 7; i++) pc.remove(pc.byTitle(`Book ${i}`).id)
+  await pc.sync(); await tab.sync()
+  await tab.engine.answerRemoval(true)
+  assert.equal(tab.byTitle('Book 0'), undefined)
+})
+
+test('a tablet joining with its own library: the PC wins shared books, its own books are added', async () => {
+  const phone = device('Phone', { primary: false, dropbox })
+  const p = phone.addBook('Alpha.epub', 'alpha book contents') // the same book, read elsewhere before sync
+  phone.upsert(p.id, { cfi: 'epubcfi(/6/90!)', fraction: 0.9, lastOpened: tick() })
+  phone.addBook('Gamma.epub', 'gamma only on the phone')
+  const pcAlpha = pc.byTitle('Alpha')
+  pc.read(pcAlpha.id, 0.4)
+  await pc.sync()
+  await phone.connect()
+  assert.equal(phone.byTitle('Alpha').fraction, 0.4, 'PC position wins on joining')
+  await pc.sync()
+  assert.ok(pc.byTitle('Gamma'), 'phone-only book added to the PC')
+  assert.equal(pc.byTitle('Alpha').fraction, 0.4)
+})
+
+test('stats are never counted twice; goals follow', async () => {
+  const day = '2026-12-02'
+  tab.stats.days[day] = { ms: 300000, pages: 5 }
+  pc.stats.days[day] = { ms: 120000, pages: 2 }
+  for (let i = 0; i < 3; i++) { await tab.sync(); await pc.sync() }
+  const total = totalStats(pc.stats, pc.state.others, new Map())
+  assert.equal(total.days[day].ms, 420000)
+  assert.equal(total.days[day].pages, 7)
+  tick(); pc.engine.noteGoals({ dailyMinutes: 30, yearBooks: 12 })
+  await pc.sync(); await tab.sync()
+  assert.deepEqual(tab.goals, { dailyMinutes: 30, yearBooks: 12 })
+})
+
+test('a custom cover travels; turning it off goes back to the book’s own', async () => {
+  const pa = pc.byTitle('Alpha')
+  fs.writeFileSync(path.join(pc.dir, 'covers', pa.id + '.jpg'), 'JPEGDATA')
+  tick(); pc.upsert(pa.id, { customCover: true, cover: `app://reader/__covers/${pa.id}.jpg?v=${clock}` })
+  await pc.sync(); await tab.sync()
+  const ta = tab.byTitle('Alpha')
+  assert.equal(ta.customCover, true)
+  assert.equal(fs.readFileSync(path.join(tab.dir, 'covers', ta.id + '.jpg'), 'utf8'), 'JPEGDATA')
+  tick(); pc.upsert(pa.id, { customCover: false })
+  await pc.sync(); await tab.sync()
+  assert.equal(tab.byTitle('Alpha').customCover, false)
+})
+
+test('large books go up in pieces', async () => {
+  const big = crypto.randomBytes(8 * 1024 * 1024 + 12345)
+  const p = path.join(pc.dir, 'books', 'Big.pdf')
+  fs.writeFileSync(p, big)
+  pc.upsert('b1b1b1b1b1b1b1b1', { path: p, title: 'Big', format: 'PDF' })
+  await pc.sync(); await tab.sync()
+  assert.ok(tab.byTitle('Big'))
+  assert.equal(sha(fs.readFileSync(tab.byTitle('Big').path)), sha(big))
+})
+
+test('an unchanged library sends nothing; a revoked token asks to reconnect', async () => {
+  await pc.sync()
+  const before = dropbox.stats.uploads
+  await pc.sync()
+  assert.equal(dropbox.stats.uploads, before, 'nothing uploaded')
+  pc.refresh = 'revoked'
+  pc.engine.client.forget()
+  tick(); await pc.engine.now()
+  assert.equal(pc.engine.status().errorKind, 'auth')
+  assert.equal(pc.state.connected, false)
+})
+
+test('a damaged book file in Dropbox is not added', async () => {
+  pc.refresh = 'fake-refresh'; pc.state.connected = true // connected again after the last test
+  pc.addBook('Delta.epub', 'delta contents')
+  await pc.sync()
+  fs.writeFileSync(path.join(TMP, 'dropbox', 'v1', 'books', sha('delta contents') + '.epub'), 'tampered')
+  const other = device('Laptop', { primary: false, dropbox })
+  await other.connect()
+  assert.equal(other.byTitle('Delta'), undefined)
+  assert.ok(other.byTitle('Alpha'), 'the others arrived')
+  assert.equal(other.engine.status().error, null)
+})

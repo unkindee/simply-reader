@@ -2,7 +2,7 @@
 
 The Android version wraps the desktop app's reader (`src/renderer/`) and book engine (`vendor/foliate-js/`) in a [Capacitor](https://capacitorjs.com/) shell. The interface is the same code as on desktop; only `window.api` (the bridge that `src/preload.js` and `src/main.js` provide on desktop) is reimplemented for Android.
 
-It's sideloaded as an APK. There's no Play Store listing, account, server or sync.
+It's sideloaded as an APK. There's no Play Store listing, account or server; sync between devices goes through the user's own Dropbox.
 
 ## What's here
 
@@ -56,7 +56,7 @@ Copy the APK to the phone and open it (allow installing from that app when asked
 
 ## Testing
 
-`npm test` covers the adapter: book references and ids, import, covers, failed writes, stats, backup layout, restoring a desktop backup (re-keying ids, covers and stats, dropping page counts), a damaged backup, an interrupted restore, and removing books.
+`npm test` covers the adapter: book references and ids, import, covers, failed writes, stats, backup layout, restoring a desktop backup (re-keying ids, covers and stats, dropping page counts), a damaged backup, an interrupted restore, removing books, and sync with a simulated computer. `test/sync.test.mjs` covers the sync engine (`src/shared/sync.mjs`) with simulated devices on a fake Dropbox (`scripts/fake-dropbox.mjs`).
 
 On a device or emulator (BlueStacks works: Settings → Advanced → Android Debug Bridge, then `HD-Adb connect 127.0.0.1:5555`):
 
@@ -70,6 +70,7 @@ On a device or emulator (BlueStacks works: Settings → Advanced → Android Deb
 - **Books** are referred to as `sr-book:<file name>`; the file is in the app's private storage (`files/books/`). A book's id is `sha1(ref).slice(0, 16)`, the desktop formula applied to the reference. Books are copied in when picked (or sent with “Open with”/“Share”); picker URIs are never kept. Files without a known extension are recognised by their first bytes.
 - **Data files** (`library.json`, `settings.json`, `stats.json`, `covers/`) have the desktop shapes. Covers are stored as `app://reader/__covers/<id>.jpg` like on desktop and rewritten to a loadable URL for the window, so backups look the same on both. Writes are temp file → fsync → rename → fsync of the folder, and a failed write rejects so the window keeps the change pending.
 - **Backups** are the desktop format and move both ways. On Android they are saved and opened with the system file picker. A restore replaces the library on the device; nothing is merged. It keeps a “Before restore” copy (the newest 3), which the backup dialog can save elsewhere.
+- **Sync** uses the shared engine (`src/shared/sync.mjs`). Sign-in opens Dropbox's page in the browser (`openSignIn`, that address only) and the user pastes the code it shows. The refresh token is encrypted with an Android Keystore key (`Secrets.java`, `files/secrets/`). Dropbox calls go through `SyncNet.java` (Dropbox's three API hosts, no redirects). Android is not the main device unless the user ticks it. A pull runs on resume and a push on pause.
 - **Not on Android:** folder import, “Show in folder”, drag and drop, and automatic weekly backups. Their controls are hidden through `api.capabilities`.
 - **Page turns** use the same effects as desktop; the page picture comes from a native capture (`SimplyReaderPlugin.capture`, `PixelCopy`). A swipe drags the page and settles with the book engine's own slide.
 - **Book layout** shows the two-page spread when it fits (landscape on a tablet), otherwise a single page on the desk.

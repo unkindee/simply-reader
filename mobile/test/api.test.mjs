@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as rules from '../../src/shared/rules.mjs'
+import { fakeDropbox } from '../../scripts/fake-dropbox.mjs'
 
 const MOBILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -23,7 +24,9 @@ for (const d of [FILES, CACHE, OUT]) fs.mkdirSync(d, { recursive: true })
 const sha16 = s => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16)
 
 // ---------------------------------------------------------------- the fake plugin
-const fake = { picks: [], pickFile: null, failWrites: false, saved: [] }
+const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null }
+let dbx = null
+const fakeDbx = () => (dbx ??= fakeDropbox(path.join(TMP, 'dropbox')))
 const resolve = (root, rel) => {
   assert.ok(typeof rel === 'string' && rel && !rel.startsWith('/') && !rel.split('/').some(p => !p || p === '.' || p === '..'), `bad path ${rel}`)
   return path.join(root === 'cache' ? CACHE : FILES, rel)
@@ -73,6 +76,18 @@ const SR = {
     return { bytes: 0 }
   },
   setChrome: async () => {}, setImmersive: async o => ({ on: o.on }), httpGet: async () => ({ status: 404 }),
+  // sync: Dropbox calls go to the fake Dropbox (scripts/fake-dropbox.mjs) in TMP/dropbox
+  dropbox: async o => {
+    let body = o.body == null ? null : Buffer.from(o.body)
+    if (o.bodyFile) body = fs.readFileSync(resolve('files', o.bodyFile.path)).subarray(o.bodyFile.offset, o.bodyFile.offset + o.bodyFile.length)
+    const r = await fakeDbx().handle({ url: o.url, headers: o.headers, body })
+    if (o.saveTo && r.status === 200) { const f = resolve('files', o.saveTo); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, r.body); return { status: 200, headers: r.headers, text: '' } }
+    return { status: r.status, headers: r.headers, text: r.body.toString('utf8') }
+  },
+  hashFile: async o => { const b = fs.readFileSync(at(o, 'path')); return { sha256: crypto.createHash('sha256').update(b).digest('hex'), size: b.length } },
+  openSignIn: async o => { fake.signIn = o.url },
+  secretGet: async o => ({ value: fake.secrets[o.name] }),
+  secretSet: async o => { if (o.value == null) delete fake.secrets[o.name]; else fake.secrets[o.name] = o.value },
   addListener: () => ({ remove() {} }),
 }
 const App = { addListener: () => ({ remove() {} }), exitApp: () => {} }
@@ -325,4 +340,56 @@ test('an old WebView is detected', async () => {
   assert.equal(webViewTooOld('Mozilla/5.0 (Linux; Android 9) Chrome/129.0.6668.70 Mobile Safari/537.36'), 0)
   assert.equal(webViewTooOld('Mozilla/5.0 (Linux; Android 8) Chrome/96.0.4664.104 Mobile Safari/537.36'), 96)
   assert.equal(webViewTooOld('no chrome here'), 0)
+})
+
+// ---------------------------------------------------------------- sync (the adapter's side; the engine has sync.test.mjs)
+test('sync: books, positions and removals go between a computer and this device', async () => {
+  const { device, tick } = await import('./sync-device.mjs')
+  const pc = device('PC', { primary: true, dropbox: fakeDbx() })
+  const a = pc.addBook('Walden.epub', 'walden contents')
+  pc.read(a.id, 0.3)
+  await pc.connect()
+  const api = await loadApi()
+  const events = []
+  api.sync.onEvent(e => events.push(e))
+  addBook('Journal.epub', 'a journal read on the tablet')
+  await api.library.upsert('sr-book:Journal.epub', { title: 'Journal', author: 'H. D. Thoreau', format: 'EPUB' })
+  assert.equal((await api.sync.info()).connected, false)
+  assert.equal((await api.sync.info()).appKey, false)
+  await assert.rejects(api.sync.connect(), /app key/)
+  await assert.rejects(api.sync.set({ appKey: 'not a key!' }), /doesn’t look like/)
+  assert.equal((await api.sync.set({ appKey: ' testkey123456ab ' })).appKey, true)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(FILES, 'sync.json'), 'utf8')).appKey, 'testkey123456ab', 'kept on the device')
+  assert.deepEqual(await api.sync.connect(), { needCode: true })
+  assert.match(fake.signIn, /client_id=testkey123456ab/)
+  assert.match(fake.signIn, /^https:\/\/www\.dropbox\.com\/oauth2\/authorize\?.*code_challenge=/)
+  await api.sync.submitCode('from dropbox')
+  assert.equal(fake.secrets.dropbox, 'fake-refresh', 'sign-in kept in the key store')
+  const st = await api.sync.now()
+  assert.equal(st.error, null)
+  assert.equal(st.primary, false, 'Android is not the main device')
+  const lib = await api.library.get()
+  const w = Object.values(lib.books).find(b => b.title === 'Walden')
+  assert.ok(w, 'the computer’s book arrived')
+  assert.equal(w.path, 'sr-book:Walden.epub')
+  assert.equal(fs.readFileSync(path.join(FILES, 'books', 'Walden.epub'), 'utf8'), 'walden contents')
+  assert.equal(w.fraction, 0.3)
+  // this device's books went the other way
+  await pc.sync()
+  assert.equal(fs.readFileSync(pc.byTitle('Journal')?.path ?? '', 'utf8'), 'a journal read on the tablet', 'this device’s book reached the computer')
+  // reading here moves the computer
+  tick(5000)
+  await api.library.upsert(w.path, { cfi: 'epubcfi(/6/70!)', fraction: 0.7, chapter: 'Higher Laws', lastOpened: Date.now(), posAt: true })
+  await api.sync.now()
+  await pc.sync()
+  assert.equal(pc.byTitle('Walden').fraction, 0.7)
+  // removed on the computer: removed here, stored copy too
+  pc.remove(pc.byTitle('Walden').id)
+  await pc.sync()
+  await api.sync.now()
+  assert.ok(!Object.values((await api.library.get()).books).some(b => b.title === 'Walden'))
+  assert.ok(!fs.existsSync(path.join(FILES, 'books', 'Walden.epub')))
+  assert.ok(events.some(e => e.type === 'library'))
+  await api.sync.disconnect({ removeDeviceFile: true })
+  assert.equal(fake.secrets.dropbox, undefined)
 })

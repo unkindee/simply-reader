@@ -18,6 +18,7 @@
     <symbol id="i-type" viewBox="0 0 24 24"><path d="M3 19L8 6l5 13M4.8 14.5h6.4M14.5 19l3.5-9 3.5 9M15.6 16.3h4.8"/></symbol>
     <symbol id="i-footer" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><path d="M3.5 15h17"/><path d="M7 17.3h6" stroke-width="2.2"/></symbol>
     <symbol id="i-backup" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="4.5" rx="1"/><path d="M5 9v9.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></symbol>
+    <symbol id="i-sync" viewBox="0 0 24 24"><path d="M19.2 9.5A7.5 7.5 0 0 0 5.6 8.2M4.8 14.5a7.5 7.5 0 0 0 13.6 1.3"/><path d="M19.5 4.5v5h-5M4.5 19.5v-5h5"/></symbol>
     <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.8h5V7M6.5 7l.9 12.2a1 1 0 0 0 1 .8h7.2a1 1 0 0 0 1-.8L17.5 7M10.2 10.5v6M13.8 10.5v6"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.4"/></symbol>
     <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></symbol>
@@ -55,6 +56,7 @@
     <div class="brand"><svg class="ic"><use href="#i-book"/></svg><span>Simply Reader</span><span id="app-version" class="version"></span></div>
     <button id="lib-stats" class="icon-btn hdr-btn" title="Reading stats" aria-label="Reading stats" hidden><svg class="ic"><use href="#i-stats"/></svg></button>
     <button id="lib-theme" class="icon-btn hdr-btn" title="Theme" aria-label="Theme" aria-haspopup="true" aria-expanded="false"><svg class="ic"><use href="#i-theme"/></svg></button>
+    <button id="lib-sync" class="icon-btn hdr-btn" title="Sync" aria-label="Sync between devices"><svg class="ic"><use href="#i-sync"/></svg></button>
     <button id="lib-backup" class="icon-btn hdr-btn" title="Backup &amp; restore" aria-label="Backup and restore"><svg class="ic"><use href="#i-backup"/></svg></button>
     <button id="lib-import" class="btn ghost" title="Import every e-book in a folder"><svg class="ic"><use href="#i-folder"/></svg><span>Import folder</span></button>
     <button id="lib-open" class="btn primary" title="Open book (Ctrl+O)"><svg class="ic"><use href="#i-plus"/></svg><span>Open book</span></button>
@@ -412,6 +414,59 @@
     </div>
   </section>
   <div class="bk-status" id="bk-status" role="status"></div>
+</dialog>
+
+<dialog id="sync-dialog" aria-labelledby="sy-heading" tabindex="-1">
+  <div class="sd-head">
+    <h2 id="sy-heading">Sync</h2>
+    <button type="button" class="icon-btn" id="sy-close" title="Close (Esc)" aria-label="Close"><svg class="ic"><use href="#i-close"/></svg></button>
+  </div>
+  <div id="sy-off">
+    <section class="bk-sec">
+      <p>Keeps your books, reading progress, highlights and notes, bookmarks, collections and reading stats the same on all your devices, through your Dropbox.</p>
+      <div id="sy-key-box" hidden>
+        <p class="sy-step">Paste the app key of your Dropbox app (dropbox.com/developers/apps › Settings). It stays on this device.</p>
+        <div class="bk-row">
+          <input id="sy-key" class="sy-input" type="text" placeholder="App key" autocomplete="off" spellcheck="false" aria-label="Dropbox app key">
+          <button type="button" class="btn primary" id="sy-key-ok">Save</button>
+        </div>
+      </div>
+      <div class="bk-row"><button type="button" class="btn primary" id="sy-connect">Connect Dropbox…</button></div>
+      <div id="sy-code-box" hidden>
+        <p class="sy-step">Allow Simply Reader on the Dropbox page that opened, then paste the code Dropbox shows.</p>
+        <div class="bk-row">
+          <input id="sy-code" class="sy-input" type="text" placeholder="Code from Dropbox" autocomplete="off" spellcheck="false" aria-label="Code from Dropbox">
+          <button type="button" class="btn primary" id="sy-code-ok">Connect</button>
+        </div>
+      </div>
+      <p class="bk-hint" id="sy-off-hint">Simply Reader gets a folder of its own in your Dropbox (Apps › your app’s name) and can’t see anything else there.</p>
+      <button type="button" class="bk-link" id="sy-use-code" hidden>Connect with a code instead</button>
+      <button type="button" class="bk-link" id="sy-change-key" hidden>Change the app key</button>
+    </section>
+  </div>
+  <div id="sy-on" hidden>
+    <section class="bk-sec">
+      <div class="bk-row">
+        <button type="button" class="btn primary" id="sy-now">Sync now</button>
+        <span class="bk-meta" id="sy-last"></span>
+      </div>
+      <p class="bk-hint" id="sy-error" hidden></p>
+    </section>
+    <section class="bk-sec">
+      <h3>This device</h3>
+      <div class="bk-row"><input id="sy-name" class="sy-input" type="text" maxlength="60" autocomplete="off" spellcheck="false" aria-label="Name of this device"></div>
+      <label class="bk-check"><input type="checkbox" id="sy-primary"><span>Main device: when two devices change the same thing, this one wins</span></label>
+    </section>
+    <section class="bk-sec">
+      <h3>Devices</h3>
+      <ul id="sy-devices"></ul>
+      <p class="bk-hint" id="sy-space"></p>
+    </section>
+    <section class="bk-sec">
+      <div class="bk-row"><button type="button" class="btn ghost small" id="sy-disconnect">Disconnect…</button></div>
+    </section>
+  </div>
+  <div class="bk-status" id="sy-status" role="status"></div>
 </dialog>
 
 <dialog id="info-dialog" aria-labelledby="info-title" tabindex="-1">

@@ -34,6 +34,8 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `src/main.js` (~900 lines) | Main process: window, `app://` protocol, CSP, all disk I/O (library, settings, stats, covers, stored books), backup/restore, network look-ups, IPC handlers |
 | `src/preload.js` | `contextBridge` exposing `window.api` (the only bridge between renderer and main), including `api.platform` (`'win32'`, `'linux'`) |
 | `src/zip.js` | Dependency-free zip writer/reader used by backups: `writeZip(dest, entries)` and `openZip(file)` → `{ names, has, read(name), extract(name, destFile) }`. Files are streamed in and out (a backup never has to fit in memory) and ZIP64 records are written past 4 GB or 65,535 files. CRC-checked, UTF-8 names, stores already-compressed files and deflates the rest |
+| `src/shared/sync.mjs` | The sync engine (see [Sync](#sync-between-devices-dropbox)), shared by desktop main (dynamic `import()`) and the Android adapter: change records, merging, the Dropbox client and `createSync(host)`. Plain ESM, no Node or DOM |
+| `scripts/fake-dropbox.mjs`, `scripts/sync-smoke-test.js` | A fake Dropbox (the API calls sync uses, in a local folder) and the two-device desktop sync test. Not part of the app |
 | `src/shared/rules.mjs` | Library rules shared by desktop main (through `require()`) and the Android adapter: allowed library fields, goals and stats cleaning, `portableName`, look-up URLs and the book-details search ranking. Plain ESM, no Node or DOM |
 | `mobile/` | The Android version (Capacitor). See [Android](#android) and `mobile/README.md` |
 | `scripts/portable.js` | Builds the portable exe (run by `npm run dist`, see [Commands](#commands)). Not part of the app |
@@ -57,6 +59,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
   - Wiktionary and Wikipedia REST (`lookup-definition`, `lookup-wikipedia`).
   - Apple iTunes Search and Open Library (`search-book-info`).
   - Cover images only from `is\d+-ssl.mzstatic.com` and `covers.openlibrary.org` (`fetch-cover-image`).
+  - Dropbox, for sync only (`DROPBOX_HOSTS` in sync.mjs: `api.dropboxapi.com`, `content.dropboxapi.com`, `notify.dropboxapi.com`), with redirects refused. The sign-in page (`www.dropbox.com/oauth2/authorize`) opens in the user's browser; desktop listens for its answer on `http://localhost:53682/` (loopback only) or takes a pasted code.
   - All of them use the User-Agent `SimplyReader/1.0 (desktop e-book reader; Electron)`. Never put the user's email or other personal data in requests.
   - `fetchAllowed()` (`net.request`, which reports redirects; `net.fetch` can't) follows redirects by hand and every hop must stay on `JSON_HOSTS` / `IMAGE_HOSTS` (Open Library covers are served from the Internet Archive). Requests give up after 20 s; responses stop at 5 MB (JSON) or 20 MB (images). Android's `Net.java` has the same rules.
 - **Path checks:** `assertBookPath()` guards every IPC that takes a book path: it rejects unsupported extensions and resolves the path. The `app://` handler serves only files inside `APP_ROOT` (checked with `path.relative`, not a string prefix).
@@ -81,6 +84,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `searchBookInfo`, `fetchCoverImage`, `chooseImage` | | Edit-details suggestions and custom covers (bytes come back to the renderer) |
 | `lookupDefinition`, `lookupWikipedia` | | |
 | `showInFolder`, `saveText`, `setFullscreen`, `capture(rect)` | | `capture` snapshots part of the window for the page-turn animation |
+| `sync.info / connect(mode) / submitCode / cancel / disconnect(opts) / now(wait) / set({ name, primary }) / reading(path) / answerRemoval(ok) / onEvent(cb)` | `sync-*` | See [Sync](#sync-between-devices-dropbox). `onEvent` gets `status`, `library`, `stats`, `goals` and `confirm-removal` |
 | `getVersion()` | `app-version` | The app version (package.json), shown beside the name in the library header. Android: the installed `versionName` |
 | `onOpenFiles(cb)`, `getPendingFiles`, `pathForFile(file)` | | Drag-and-drop uses `webUtils.getPathForFile` |
 
@@ -90,6 +94,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 - **`settings.json`**: `{ reader: G, goals, backup: { auto, folder, lastAt, lastPath, lastAutoAt, lastError }, windowBounds, windowMaximized }`.
 - **`stats.json`**: `{ days: { 'YYYY-MM-DD': { ms, pages } }, books: { [id]: ms } }`.
 - **`books/`**: stored copies. **`covers/<id>.jpg`**: covers, up to 800 px wide. **`backups/`**: automatic "Before restore …zip" safety copies; after a successful restore only the 5 newest are kept (`pruneSafetyCopies`, never the file just restored from; Android keeps 3). **`restore-staging/`, `restore-replaced/`, `restore-journal.json`** exist only while a restore runs (see [Backup and restore](#backup-and-restore)). Temp files a quit cut short (`books/*.part`, `covers/*.tmp`, safety-copy `.part`s) older than this start are deleted by `removeLeftovers()` (in `ready()`); an automatic backup removes its own cut-short `.part` in the backup folder. Android does the same natively (`SimplyReaderPlugin.removeLeftovers`).
+- **`sync.json`** (only once sync was set up; never in backups): device id and name, `primary`, `connected`, the pasted Dropbox app key (`appKey`), the Dropbox refresh token (`token: { enc }` with `safeStorage`, `{ plain }` only where Linux has no keyring), tombstones (`removed`), goals record, the other devices' stats (`others`), the device list, the Dropbox cursor. **`sync-cache.json`**: the other devices' files as last downloaded. **`sync-tmp/`**: downloads in progress, cleared at start.
 - **Writes:** `writeJSON(file, data)` serializes and coalesces writes per file (temp file flushed to disk, then renamed) and its promise rejects when the write fails. A JSON file that can't be parsed is copied to `<name>.damaged-<time>` before anything writes over it. One that exists but can't be read (still locked after a few seconds of retries, `files.readFile`) starts the session with the fallback, and `writeJSON` refuses to write over it until a restart (`unreadable`). Use it where a failure must stop the operation (restore, remove); `saveJSON` only logs the failure, as most saves did before.
 - **Renderer `localStorage`** (per-machine view choices, also carried in backups as `prefs.json`): `libMode` (`covers|shelf|list`), `libFilter` (`all|reading|unread|finished|c:<collection>`), `sort`, `readingSpeed` (`{ size, ms }`). **`sessionStorage.restored`** holds the toast text shown after a restore reloads the window.
 
@@ -110,6 +115,7 @@ Every key the renderer may write must be in main's `allowed` list in `library-up
 | `pagination: { key, pages: number[], prev? }` | Cached page counts per section for the last layout key, plus `prev: { key, pages }` for the layout before it (rotation, immersive mode) |
 | `prefs` | The book's own reading settings (only `BOOK_KEYS` that differ from the defaults) |
 | `info` | Cached Book-info details: `{ v: INFO_V, description, publisher, published, language, subjects, series, isbn, sections, fixedPages, words }`. Bump `INFO_V` in app.js to force recomputation |
+| `hash`, `storedName`, `size`, `sync` | Sync only: the file's SHA-256 (books are matched across devices by it), and the change records (`sync = { life, pos, custom, coll, fin, cover, a, b }`) written by `stampChanges` on every upsert. Never sent by the renderer; `upsert` with `posAt: true` marks a position the user moved (not one restored from the library) |
 | `missing` | Recomputed by main on every `library.get` (true when the file is gone). It can end up in library.json but is never trusted from there, and backups strip it |
 
 ### Ids
@@ -225,6 +231,20 @@ On Android the capture is native (`PixelCopy`, at CSS-pixel resolution, returned
 - **Interrupted restore:** `finishInterruptedRestore()` runs before anything reads the data folder (`ready()`). If the journal exists, it finishes the swap and moves the staged JSON files into place; otherwise it deletes leftover `restore-staging/` and `restore-replaced/` folders. The journal and the staged JSON files are flushed to disk before the swap. A journal that exists but can't be parsed still means a restore was under way: the books to keep are worked out from the staged (or live) library, and if neither can be read nothing is deleted (`readRestoreJournal`). Android does the same, refuses backups and restores while the journal exists, and prunes safety copies only after a successful restore, newest first by the time in their names.
 - **Automatic backup:** `autoBackupIfDue()` runs 60 s after start and every 6 h, at most weekly, into `settings.backup.folder`. It keeps the 5 newest files named `Simply Reader auto-backup YYYY-MM-DD.zip` and never touches other files. The view choices it includes (`prefs.json`) are sent to main by `shareViewPrefs()` whenever one changes.
 - **When you add persistent data**, make sure it travels: library entry fields do automatically. A new `settings.json` key must be added to `createBackup` and `restoreBackup`. New files need zip entries.
+
+## Sync between devices (Dropbox)
+
+`src/shared/sync.mjs` does the work; desktop main and `mobile/web/api.js` each give it a **host** (library, files, network, state; the list is above `createSync`). The plan and its reasons are in `SYNC-PLAN.md`.
+
+- **Dropbox app:** "Simply Reader Sync", scoped, App folder access, PKCE (no secret in the app). **Its app key is not in the repository** (the owner's wish): the Sync dialog asks for it once per device and keeps it in `sync.json` (`appKey`, changeable only while disconnected, checked by `validAppKey`). `DROPBOX_APP_KEY` in sync.mjs stays empty; never commit a key. Dev builds can also take `SIMPLY_READER_DROPBOX_KEY`.
+- **Layout in the app folder:** `/v1/devices/<deviceId>.json` (each device writes only its own: its whole merged view of the library, goals and its own stats), `/v1/books/<sha256><ext>`, `/v1/covers/<hash>-<at>.jpg` (custom covers only; a book's own cover is made again on each device).
+- **Merging:** every synced field has a record `{ at, by, pri?, base, v?, del? }`. `pickRec`: the newest wins, except that a record from the **main device** (`primary`, desktop by default, Android not) wins over a concurrent one; a record whose `base` (the newest main-device file the device had merged) is at least the main device's record supersedes it. Old entries without records get `at` from lastOpened/added and `base` 0, so the computer wins when a device first joins. Highlights and bookmarks merge one by one; deletions are records with `del`.
+- **Removals** are tombstones by hash. More than 5 at once (or 3 and over 20% of the library) wait for the user (`confirm-removal`); the open book is removed after it's closed (`sync.reading`).
+- **Positions:** only a page the user moved to is stamped (`posAt`); opening a book syncs first (2 s at most). An open book is never moved: a toast offers “Go there”.
+- **Stats:** each device's own `stats.json` stays as it was (and in backups); the others' come from their device files and are added by `totalStats` for the window. Goals: newest wins.
+- **When:** 30 s after a change, every 5 min, on focus (at most every 20 s), when the window is hidden, before quitting (3 s at most), and on Android on resume/pause. Desktop also long-polls `notify.dropboxapi.com`. A device file is uploaded only when its content changed.
+- **Adding a library field:** add it to `LIBRARY_FIELDS` and, if it should travel, a record in `stampChanges` and `patchEntry` (sync.mjs) and the device view.
+- **Tests:** `cd mobile && npm test` (engine and adapter on a fake Dropbox). Desktop, two sandboxes and a fake Dropbox folder (`SIMPLY_READER_SYNC_FAKE=<dir>`, dev only): see the top of `scripts/sync-smoke-test.js`.
 
 ## Linux
 

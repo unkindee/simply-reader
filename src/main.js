@@ -440,6 +440,7 @@ if (!app.requestSingleInstanceLock()) {
     session.defaultSession.setPermissionCheckHandler((_wc, permission) => ALLOWED_PERMISSIONS.has(permission))
     loadLibrary() // start reading now; IPC handlers await the same promise
     await createWindow()
+    startSync().catch(e => console.error('sync', e))
     // weekly automatic backup (if turned on): shortly after start, then every few hours
     setTimeout(() => autoBackupIfDue().catch(e => console.error(e)), 60e3)
     setInterval(() => autoBackupIfDue().catch(e => console.error(e)), 6 * 3600e3)
@@ -457,6 +458,8 @@ if (!app.requestSingleInstanceLock()) {
     const settle = async () => {
       await pause(100) // messages sent while the window closed reach their handlers
       await Promise.allSettled([...inflight])
+      // the last position and changes reach Dropbox, if that's quick
+      if (syncState?.connected) await Promise.race([syncEngine.now().catch(() => {}), pause(3000)])
       await Promise.allSettled([...writers.values()].map(w => w.running))
     }
     Promise.race([settle(), pause(5000)]).finally(() => app.quit())
@@ -537,7 +540,7 @@ ipcMain.handle('library-get', async () => {
 
 ipcMain.handle('library-upsert', tracked(async (_e, p, data) => {
   const file = assertBookPath(p)
-  await loadLibrary()
+  await Promise.all([loadLibrary(), loadSyncState()])
   const id = bookId(file)
   // never create an entry for a file that isn't there (e.g. a late save for a book that a
   // restore has just replaced)
@@ -567,21 +570,32 @@ ipcMain.handle('library-upsert', tracked(async (_e, p, data) => {
     if (!existed && now) prev = now // added meanwhile by another save
     data = { ...data, cover: `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}` }
   }
+  const before = library.books[id] === prev ? { ...prev } : null // null: a new entry
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = data[k]
   prev.path = file
+  // what the user changed, for sync (src/shared/sync.mjs); also before Dropbox is connected
+  syncLib.stampChanges(before, prev, data, syncEngine.ctx())
   library.books[id] = prev
   await saveLibrary().catch(logWriteError(LIBRARY_FILE))
+  syncEngine.changed()
   return prev
 }))
 
 ipcMain.handle('library-remove', tracked(async (_e, id) => {
-  await loadLibrary()
+  await Promise.all([loadLibrary(), loadSyncState()])
+  // every device removes it too: sync needs the book's content hash, read before the file goes
+  if (syncState.connected && library.books[id] && !library.books[id].hash) await syncHost.describe(library.books[id]).catch(() => {})
   const removed = library.books[id]
   delete library.books[id]
   try { await saveLibrary() }
   catch (e) { // the entry (and its stored copy) stay if the library couldn't be saved
     if (removed) library.books[id] = removed
     throw e
+  }
+  if (removed?.hash) {
+    syncEngine.noteRemoved(removed)
+    await saveSyncState().catch(logWriteError(SYNC_FILE))
+    syncEngine.changed()
   }
   // The stored copy belongs to the library: delete it with the entry (never the user's original).
   // A backup running now may be reading it, so the files go once it's done; by then a restore
@@ -684,12 +698,19 @@ let statsLoad = null
 const loadStats = () => (statsLoad ??= ready().then(() => readJSON(STATS_FILE, {})).then(s => {
   stats = { days: {}, books: {}, ...s }
 })).then(() => stats) // the live object (a restore replaces it)
-ipcMain.handle('stats-get', () => loadStats())
+// this computer's reading time plus what other devices report through sync
+const statsForWindow = async () => {
+  await Promise.all([loadStats(), loadLibrary(), loadSyncState()])
+  if (!syncState.others || !Object.keys(syncState.others).length) return stats
+  const idByHash = new Map(Object.values(library.books).filter(b => b.hash).map(b => [b.hash, b.id]))
+  return syncLib.totalStats(stats, syncState.others, idByHash)
+}
+ipcMain.handle('stats-get', statsForWindow)
 ipcMain.handle('stats-add', tracked(async (_e, add) => {
   await loadStats()
-  if (!applyStatsAdd(stats, add)) return stats // clamped: at most 6 hours and 10,000 pages a call
+  if (!applyStatsAdd(stats, add)) return statsForWindow() // clamped: at most 6 hours and 10,000 pages a call
   await saveJSON(STATS_FILE, stats)
-  return stats
+  return statsForWindow()
 }))
 
 // ---------- backup & restore ----------
@@ -1129,6 +1150,10 @@ ipcMain.handle('goals-set', tracked(async (_e, goals) => {
   await loadSettings()
   settings.goals = cleanGoals(goals)
   await saveJSON(SETTINGS_FILE, settings)
+  await loadSyncState()
+  syncEngine.noteGoals(settings.goals)
+  await saveSyncState().catch(logWriteError(SYNC_FILE))
+  syncEngine.changed()
   return settings.goals
 }))
 
@@ -1164,3 +1189,277 @@ ipcMain.handle('set-fullscreen', (_e, on) => {
   win.setFullScreen(next)
   return next
 })
+
+// ---------- sync between devices (Dropbox) ----------
+// The engine (merging, what to download and upload) is shared with Android: src/shared/sync.mjs.
+// Here: its state files, this computer's library and files, and the HTTP calls, which may only
+// reach Dropbox's API hosts. The window asks through the sync-* IPC calls and hears 'sync-event'.
+const syncLib = require('./shared/sync.mjs')
+const SYNC_FILE = path.join(DATA_DIR, 'sync.json') // device id and name, the Dropbox token, removals; never in backups
+const SYNC_CACHE = path.join(DATA_DIR, 'sync-cache.json') // the other devices' files, as last downloaded
+const SYNC_TMP = path.join(DATA_DIR, 'sync-tmp')
+// development and tests only: a folder that stands in for Dropbox (scripts/fake-dropbox.mjs)
+const SYNC_FAKE = !app.isPackaged && process.env.SIMPLY_READER_SYNC_FAKE ? path.resolve(process.env.SIMPLY_READER_SYNC_FAKE) : null
+// the Dropbox app's key isn't in the code: the user pastes it once per device (sync.json appKey)
+const dropboxKey = () => SYNC_FAKE ? 'fake' : syncState?.appKey || syncLib.DROPBOX_APP_KEY || (!app.isPackaged && process.env.SIMPLY_READER_DROPBOX_KEY) || ''
+const REDIRECT_PORT = 53682
+const REDIRECT_URI = `http://localhost:${REDIRECT_PORT}/`
+let syncState = null, syncStateLoad = null, syncCache = null, openPath = null
+
+const loadSyncState = () => (syncStateLoad ??= ready().then(() => readJSON(SYNC_FILE, {})).then(async s => {
+  syncState = s && typeof s === 'object' ? s : {}
+  if (!/^[0-9a-f]{16}$/.test(syncState.deviceId ?? '')) {
+    syncState.deviceId = crypto.randomBytes(8).toString('hex')
+    syncState.deviceName ??= require('node:os').hostname() || 'Computer'
+    syncState.primary ??= true // a computer is the main device: it wins conflicts
+    await saveJSON(SYNC_FILE, syncState)
+  }
+  return syncState
+}))
+const saveSyncState = () => writeJSON(SYNC_FILE, syncState)
+
+// the refresh token, encrypted with the system's key store when there is one
+const { safeStorage } = require('electron')
+const getRefresh = async () => {
+  const t = (await loadSyncState()).token
+  if (!t) return null
+  if (t.plain) return t.plain
+  try { return safeStorage.decryptString(Buffer.from(t.enc, 'base64')) } catch { return null }
+}
+const setRefresh = async token => {
+  await loadSyncState()
+  if (!token) delete syncState.token
+  else if (safeStorage.isEncryptionAvailable() && !(process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text'))
+    syncState.token = { enc: safeStorage.encryptString(token).toString('base64') }
+  else syncState.token = { plain: token }
+  await saveSyncState()
+}
+
+const sha256File = file => new Promise((resolve, reject) => {
+  const h = crypto.createHash('sha256')
+  require('node:fs').createReadStream(file).on('data', c => h.update(c)).on('error', reject).on('end', () => resolve(h.digest('hex')))
+})
+
+// One HTTPS call to Dropbox. A response saved to a file (saveTo) is streamed; one stalled for a
+// minute gives up. Redirects are refused: Dropbox's API never sends any.
+const DROPBOX_UA = 'SimplyReader/1.0 (desktop e-book reader; Electron)'
+let fakeHandle = null
+async function dropboxHttp({ url, headers = {}, body, bodyFile, saveTo, timeout = 60000 }) {
+  const u = new URL(url)
+  if (u.protocol !== 'https:' || u.port || !syncLib.DROPBOX_HOSTS.includes(u.hostname)) throw new Error('Host not allowed')
+  let data = body == null ? null : Buffer.from(body)
+  if (bodyFile) {
+    const fh = await fs.open(bodyFile.ref, 'r')
+    try {
+      data = Buffer.alloc(bodyFile.length)
+      const { bytesRead } = await fh.read(data, 0, bodyFile.length, bodyFile.offset)
+      if (bytesRead !== bodyFile.length) throw new Error('The file changed while it was being sent')
+    } finally { await fh.close() }
+  }
+  if (SYNC_FAKE) {
+    fakeHandle ??= (await import(pathToFileURL(path.join(APP_ROOT, 'scripts', 'fake-dropbox.mjs')).href)).fakeDropbox(SYNC_FAKE).handle
+    const r = await fakeHandle({ url: u.href, headers, body: data })
+    if (saveTo && r.status === 200) { await fs.mkdir(path.dirname(saveTo), { recursive: true }); await fs.writeFile(saveTo, r.body); return { status: 200, headers: r.headers, text: '' } }
+    return { status: r.status, headers: r.headers, text: r.body.toString('utf8') }
+  }
+  const ctl = new AbortController()
+  let timer = setTimeout(() => ctl.abort(), timeout)
+  const alive = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), Math.max(timeout, 60000)) }
+  try {
+    const res = await net.fetch(u.href, { method: 'POST', headers: { ...headers, 'User-Agent': DROPBOX_UA }, body: data, redirect: 'error', signal: ctl.signal })
+    const hdrs = {}
+    res.headers.forEach((v, k) => { hdrs[k.toLowerCase()] = v })
+    if (saveTo && res.status === 200) {
+      await fs.mkdir(path.dirname(saveTo), { recursive: true })
+      const out = await fs.open(saveTo, 'w')
+      try {
+        for await (const chunk of res.body) { alive(); await out.write(chunk) }
+        await out.sync()
+      } finally { await out.close() }
+      return { status: res.status, headers: hdrs, text: '' }
+    }
+    const buf = Buffer.from(await res.arrayBuffer())
+    if (buf.length > 64 * 1024 * 1024) throw new Error('Response too large')
+    return { status: res.status, headers: hdrs, text: buf.toString('utf8') }
+  } catch (e) {
+    if (ctl.signal.aborted) throw new Error('The connection to Dropbox timed out')
+    throw e
+  } finally { clearTimeout(timer) }
+}
+
+// a downloaded book into the library folder, under its own name (" (2)" if another book has it)
+async function storeDownloaded(tmp, name, hash) {
+  if (await sha256File(tmp) !== hash) { await fs.rm(tmp, { force: true }); console.error('sync: a downloaded book was damaged'); return null }
+  await fs.mkdir(BOOKS_DIR, { recursive: true })
+  const base = ON_WINDOWS ? portableName(name) : fitName(portableName(name))
+  if (!isSupported(base)) { await fs.rm(tmp, { force: true }); return null }
+  for (let n = 1; ; n++) {
+    const fileName = n === 1 ? base : numbered(base, n)
+    const dest = path.join(BOOKS_DIR, fileName)
+    const key = dest.toLowerCase()
+    while (claimedNames.has(key)) await claimedNames.get(key)
+    let release
+    claimedNames.set(key, new Promise(r => (release = r)))
+    try {
+      const existing = await findStored(fileName)
+      if (!existing) { await files.rename(tmp, dest); return dest }
+      if (await sha256File(existing) === hash) { await fs.rm(tmp, { force: true }); return existing }
+    } finally { claimedNames.delete(key); release() }
+  }
+}
+
+const syncHost = {
+  platform: process.platform,
+  appKey: dropboxKey,
+  http: dropboxHttp,
+  getRefresh, setRefresh,
+  me: () => syncState.deviceId,
+  primary: () => syncState.primary !== false,
+  now: () => Date.now(),
+  state: () => syncState,
+  saveState: () => saveSyncState(),
+  cache: async () => (syncCache ??= await readJSON(SYNC_CACHE, null).then(c => c?.files ? c : { files: {}, revs: {} })),
+  saveCache: () => writeJSON(SYNC_CACHE, syncCache),
+  library: () => loadLibrary(),
+  saveLibrary: () => saveLibrary(),
+  // the entry's content hash (once), its stored file's name and size; true if any changed
+  async describe(e) {
+    if (!e.path || !await exists(e.path)) return false
+    const name = path.basename(e.path)
+    const size = (await fs.stat(e.path)).size
+    let changed = false
+    if (!e.hash || e.size !== size) { e.hash = await sha256File(e.path); changed = true }
+    if (e.storedName !== name || e.size !== size) { e.storedName = name; e.size = size; changed = true }
+    return changed
+  },
+  ownStats: () => syncLib.ownStatsByHash(stats, library),
+  bookRef: async e => (await exists(e.path)) ? e.path : null,
+  coverRef: async e => {
+    const f = path.join(COVERS_DIR, e.id + '.jpg')
+    return await exists(f) ? { ref: f, size: (await fs.stat(f)).size } : null
+  },
+  tempRef: async name => {
+    await fs.mkdir(SYNC_TMP, { recursive: true })
+    return path.join(SYNC_TMP, `${crypto.randomBytes(6).toString('hex')}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`)
+  },
+  placeBook: (tmp, name, hash) => storeDownloaded(tmp, name, hash),
+  async addEntry(file, fields) {
+    const id = bookId(file)
+    if (library.books[id]) return library.books[id]
+    const e = { id, path: file, ...fields, storedName: path.basename(file), size: (await fs.stat(file)).size }
+    library.books[id] = e
+    return e
+  },
+  async removeEntry(e) {
+    if (library.books[e.id] !== e) return
+    delete library.books[e.id]
+    await saveLibrary()
+    exclusive(async () => {
+      if (e.path && isStored(e.path) && !Object.values(library.books).some(b => b.path === e.path)) await fs.rm(e.path, { force: true })
+      if (!library.books[e.id]) await fs.rm(path.join(COVERS_DIR, e.id + '.jpg'), { force: true })
+    }).catch(err => console.error('sync: could not delete the files', err))
+  },
+  async writeCover(e, tmp) {
+    await fs.mkdir(COVERS_DIR, { recursive: true })
+    await files.rename(tmp, path.join(COVERS_DIR, e.id + '.jpg'))
+    e.cover = `app://reader${COVERS_ROUTE}${e.id}.jpg?v=${Date.now()}`
+    e.customCover = true
+  },
+  isOpen: e => !!openPath && pathKey(openPath) === pathKey(e.path),
+  async setGoals(g) { await loadSettings(); settings.goals = cleanGoals(g); await saveJSON(SETTINGS_FILE, settings) },
+  emit: ev => { if (win && !win.isDestroyed()) win.webContents.send('sync-event', ev) },
+}
+const syncEngine = syncLib.createSync(syncHost)
+
+async function startSync() {
+  await Promise.all([loadSyncState(), loadLibrary(), loadStats(), loadSettings()])
+  await fs.rm(SYNC_TMP, { recursive: true, force: true }).catch(() => {})
+  syncEngine.start()
+  // while the app runs, a change made on another device is fetched within seconds
+  const pause = ms => new Promise(r => setTimeout(r, ms))
+  for (;;) {
+    if (!syncState.connected || !syncState.cursor) { await pause(20000); continue }
+    try { if (await syncEngine.waitForChange(120)) await syncEngine.now() }
+    catch (e) { console.warn('sync: waiting for changes', e.message); await pause(60000) }
+  }
+}
+
+// sign in: Dropbox's page in the browser, which sends the code back to a one-time local server
+let pendingAuth = null, authServers = []
+const closeAuthServers = () => { for (const s of authServers) s.close(); authServers = [] }
+ipcMain.handle('sync-info', async () => { await loadSyncState(); return syncEngine.status() })
+ipcMain.handle('sync-connect', async (_e, mode) => {
+  await loadSyncState()
+  if (!dropboxKey()) throw new Error('Paste the Dropbox app key first.')
+  const pk = await syncLib.pkcePair()
+  if (SYNC_FAKE) { await syncEngine.connect({ code: 'fake', verifier: pk.verifier }); return { connected: true } }
+  closeAuthServers()
+  if (mode === 'code') {
+    pendingAuth = { ...pk, redirectUri: null }
+    shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge }))
+    return { needCode: true }
+  }
+  const http = require('node:http')
+  const got = new Promise((resolve, reject) => {
+    const handler = (req, res) => {
+      const q = new URL(req.url, REDIRECT_URI).searchParams
+      if (!q.has('state')) { res.writeHead(404); res.end(); return }
+      const ok = q.get('state') === pk.state && q.get('code')
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><meta charset="utf-8"><title>Simply Reader</title><body style="font:16px system-ui;padding:40px">${ok
+        ? 'Simply Reader is connected to Dropbox. You can close this tab.' : 'Dropbox didn’t connect. Go back to Simply Reader and try again.'}</body>`)
+      closeAuthServers()
+      if (ok) resolve(q.get('code')); else reject(new Error(q.get('error_description') || 'Dropbox didn’t connect'))
+    }
+    // localhost may be 127.0.0.1 or ::1 in the browser: listen on both
+    let listening = 0, failed = 0
+    for (const host of ['127.0.0.1', '::1']) {
+      const s = http.createServer(handler)
+      s.on('error', () => { if (++failed === 2) reject(Object.assign(new Error('port'), { port: true })) })
+      s.listen(REDIRECT_PORT, host, () => { if (++listening === 1) shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge, state: pk.state, redirectUri: REDIRECT_URI })) })
+      authServers.push(s)
+    }
+    setTimeout(() => { closeAuthServers(); reject(new Error('Dropbox didn’t answer in time. Try again.')) }, 5 * 60e3)
+  })
+  let code
+  try { code = await got } catch (e) {
+    if (e.port) { // the port is taken: Dropbox shows a code to paste instead
+      pendingAuth = { ...pk, redirectUri: null }
+      shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge }))
+      return { needCode: true }
+    }
+    throw e
+  }
+  await syncEngine.connect({ code, verifier: pk.verifier, redirectUri: REDIRECT_URI })
+  return { connected: true }
+})
+ipcMain.handle('sync-code', async (_e, code) => {
+  if (!pendingAuth) throw new Error('Start again with “Connect Dropbox”.')
+  await syncEngine.connect({ code, verifier: pendingAuth.verifier, redirectUri: pendingAuth.redirectUri })
+  pendingAuth = null
+  return { connected: true }
+})
+ipcMain.handle('sync-cancel', () => { closeAuthServers(); pendingAuth = null })
+ipcMain.handle('sync-disconnect', async (_e, opts) => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() })
+ipcMain.handle('sync-now', (_e, wait) => syncEngine.now(typeof wait === 'number' ? wait : 0).then(() => syncEngine.status()))
+ipcMain.handle('sync-set', async (_e, o = {}) => {
+  await loadSyncState()
+  if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
+  if (typeof o.primary === 'boolean') syncState.primary = o.primary
+  if ('appKey' in o) {
+    if (syncState.connected) throw new Error('Disconnect first to change the app key.')
+    if (o.appKey && !syncLib.validAppKey(o.appKey)) throw new Error('That doesn’t look like a Dropbox app key.')
+    if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey
+  }
+  delete syncState.lastPushed
+  await saveSyncState()
+  syncEngine.changed()
+  return syncEngine.status()
+})
+// the book open in the window: a removal from another device waits until it's closed
+ipcMain.handle('sync-reading', (_e, p) => {
+  const was = openPath
+  openPath = typeof p === 'string' && isSupported(p) ? path.resolve(p) : null
+  if (was && !openPath) syncEngine.changed()
+})
+ipcMain.handle('sync-answer', (_e, ok) => syncEngine.answerRemoval(!!ok))

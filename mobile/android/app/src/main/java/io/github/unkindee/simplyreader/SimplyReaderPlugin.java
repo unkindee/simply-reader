@@ -121,6 +121,7 @@ public class SimplyReaderPlugin extends Plugin {
         r.put("filesDir", getContext().getFilesDir().getAbsolutePath());
         r.put("cacheDir", getContext().getCacheDir().getAbsolutePath());
         r.put("sdk", Build.VERSION.SDK_INT);
+        r.put("model", Build.MODEL); // the default device name for sync
         PackageInfo web = WebView.getCurrentWebViewPackage();
         r.put("webView", web == null ? null : web.packageName + " " + web.versionName);
         try {
@@ -713,6 +714,100 @@ public class SimplyReaderPlugin extends Plugin {
                     else r.put("text", new String(res.body, StandardCharsets.UTF_8));
                 }
                 call.resolve(r);
+            } catch (Exception e) {
+                call.reject(e.getMessage(), e);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- sync (Dropbox, see SyncNet)
+    /** one call to Dropbox: { url, headers, body (text), bodyFile: { path, offset, length }, saveTo, timeout } */
+    @PluginMethod
+    public void dropbox(PluginCall call) {
+        work.execute(() -> {
+            try {
+                java.util.Map<String, String> headers = new java.util.HashMap<>();
+                JSObject h = call.getObject("headers", new JSObject());
+                java.util.Iterator<String> keys = h.keys();
+                while (keys.hasNext()) {
+                    String k = keys.next();
+                    headers.put(k, h.getString(k));
+                }
+                String text = call.getString("body");
+                JSObject bf = call.getObject("bodyFile");
+                File bodyFile = bf == null ? null : Storage.resolve(getContext(), "files", bf.getString("path"));
+                long offset = bf == null ? 0 : bf.getLong("offset");
+                long length = bf == null ? 0 : bf.getLong("length");
+                String save = call.getString("saveTo");
+                File saveTo = save == null ? null : Storage.resolve(getContext(), "files", save);
+                SyncNet.Response res = SyncNet.post(call.getString("url", ""), headers,
+                    text == null ? null : text.getBytes(StandardCharsets.UTF_8), bodyFile, offset, length, saveTo,
+                    call.getInt("timeout", 60000));
+                JSObject r = new JSObject();
+                r.put("status", res.status);
+                JSObject rh = new JSObject();
+                for (java.util.Map.Entry<String, String> e : res.headers.entrySet()) rh.put(e.getKey(), e.getValue());
+                r.put("headers", rh);
+                r.put("text", res.text);
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject(Storage.friendly(e.getMessage()), e);
+            }
+        });
+    }
+
+    /** SHA-256 and size of a file in private storage */
+    @PluginMethod
+    public void hashFile(PluginCall call) {
+        work.execute(() -> {
+            try {
+                File f = file(call, "path");
+                JSObject r = new JSObject();
+                r.put("sha256", SyncNet.sha256(f));
+                r.put("size", f.length());
+                call.resolve(r);
+            } catch (Exception e) {
+                call.reject(e.getMessage(), e);
+            }
+        });
+    }
+
+    /** Dropbox's sign-in page in the browser; no other address */
+    @PluginMethod
+    public void openSignIn(PluginCall call) {
+        String url = call.getString("url", "");
+        if (!url.startsWith("https://www.dropbox.com/oauth2/authorize?")) {
+            call.reject("Not allowed");
+            return;
+        }
+        try {
+            Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
+            i.addCategory(Intent.CATEGORY_BROWSABLE);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getContext().startActivity(i);
+            call.resolve();
+        } catch (ActivityNotFoundException e) {
+            call.reject("No browser found");
+        }
+    }
+
+    @PluginMethod
+    public void secretGet(PluginCall call) {
+        work.execute(() -> {
+            try {
+                call.resolve(new JSObject().put("value", Secrets.get(getContext(), call.getString("name"))));
+            } catch (Exception e) {
+                call.reject(e.getMessage(), e);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void secretSet(PluginCall call) {
+        work.execute(() -> {
+            try {
+                Secrets.set(getContext(), call.getString("name"), call.getString("value"));
+                call.resolve();
             } catch (Exception e) {
                 call.reject(e.getMessage(), e);
             }

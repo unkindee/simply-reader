@@ -48,4 +48,17 @@ contextBridge.exposeInMainWorld('api', {
   getVersion: () => ipcRenderer.invoke('app-version'),
   capture: rect => ipcRenderer.invoke('capture', rect),
   saveText: (name, text) => ipcRenderer.invoke('save-text', name, text),
+  // sync between devices through Dropbox (src/shared/sync.mjs)
+  sync: {
+    info: () => ipcRenderer.invoke('sync-info'),
+    connect: mode => ipcRenderer.invoke('sync-connect', mode),
+    submitCode: code => ipcRenderer.invoke('sync-code', code),
+    cancel: () => ipcRenderer.invoke('sync-cancel'),
+    disconnect: opts => ipcRenderer.invoke('sync-disconnect', opts),
+    now: wait => ipcRenderer.invoke('sync-now', wait),
+    set: o => ipcRenderer.invoke('sync-set', o),
+    reading: p => ipcRenderer.invoke('sync-reading', p),
+    answerRemoval: ok => ipcRenderer.invoke('sync-answer', ok),
+    onEvent: cb => ipcRenderer.on('sync-event', (_e, ev) => cb(ev)),
+  },
 })

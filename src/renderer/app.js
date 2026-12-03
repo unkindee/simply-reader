@@ -363,8 +363,9 @@ const formatAuthor = a => {
 const baseName = p => p.replace(/^sr-book:/, '').split(/[\\/]/).pop() // Android books are "sr-book:<file name>"
 const stripExt = n => n.replace(/\.[^.]+$/, '')
 
-function toast(msg, type = '', ms = 3500) {
-  const t = el('div', { class: 'toast ' + type, text: msg })
+function toast(msg, type = '', ms = 3500, action) {
+  const t = el('div', { class: 'toast ' + type + (action ? ' has-action' : '') }, el('span', { text: msg }))
+  if (action) t.append(el('button', { class: 'toast-action', text: action.label, onclick: () => { t.remove(); action.run() } }))
   $('#toasts').append(t)
   setTimeout(() => t.remove(), ms)
 }
@@ -732,7 +733,7 @@ async function removeSelected() {
   const books = [...listSel].map(id => libCache[id]).filter(Boolean)
   if (!books.length) return
   const names = books.slice(0, 3).map(b => `“${b.title}”`).join(', ') + (books.length > 3 ? ` and ${books.length - 3} more` : '')
-  if (!confirm(`Remove ${plural(books.length, 'book')} from the library?\n\n${names}\n\nTheir saved copies, reading positions, bookmarks and highlights will be deleted. Your original files are not touched.`)) return
+  if (!confirm(`Remove ${plural(books.length, 'book')} from the library${syncOn() ? ' on all your devices' : ''}?\n\n${names}\n\nTheir saved copies, reading positions, bookmarks and highlights will be deleted. Your original files are not touched.`)) return
   if (current && books.some(b => b.id === current.id)) await closeBook()
   let failed = 0
   for (const b of books) await api.library.remove(b.id).catch(e => { console.error(e); failed++ })
@@ -1069,9 +1070,9 @@ $('#card-menu').addEventListener('click', async e => {
   else if (action === 'edit') openEditDialog(b)
   else if (action === 'collections') openCollections(b, menuAnchor)
   else if (action === 'folder') api.showInFolder(b.path).catch(() => toast('File not found', 'error'))
-  else if (action === 'reset') { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null }); refreshLibrary() }
+  else if (action === 'reset') { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }); refreshLibrary() }
   else if (action === 'remove') {
-    if (!confirm(`Remove “${b.title}” from the library?
+    if (!confirm(`Remove “${b.title}” from the library${syncOn() ? ' on all your devices' : ''}?
 
 Its saved copy, reading position, bookmarks and highlights will be deleted.`)) return
     try { await api.library.remove(b.id) }
@@ -2080,7 +2081,9 @@ $('#bk-restore').onclick = () => backupBusy('Reading the backup…', async () =>
   const question = api.platform === 'android'
     ? `Replace this device’s library with the backup${when} (${plural(pick.books, 'book')})?\n\nThe library here (${plural(now, 'book')}) is replaced, not merged: its reading progress, highlights and notes are replaced too. A copy of it is saved first.`
     : `Restore the backup${when} with ${plural(pick.books, 'book')}?\n\nIt replaces your current library (${plural(now, 'book')}). A copy of the current library is saved first, so you can go back to it.`
-  if (now && !confirm(question)) {
+  // with sync on, the other devices' changes come back after the restore
+  const synced = syncOn() ? '\n\nSync is on: books removed on your other devices stay removed, and their books and newer reading positions come back here.' : ''
+  if (now && !confirm(question + synced)) {
     $('#bk-status').textContent = ''
     return
   }
@@ -2098,6 +2101,213 @@ $('#bk-restore').onclick = () => backupBusy('Reading the backup…', async () =>
   } catch {}
   location.reload() // start fresh from the restored library and settings
 })
+
+// ----- sync between devices (Dropbox). The work is done by main (desktop) or the Android
+// adapter (src/shared/sync.mjs); this shows its state and tells it what the reader does.
+let syncStatus = { connected: false }
+const syncOn = () => !!api.sync && !!syncStatus.connected
+const ago = t => {
+  const s = Math.round((Date.now() - t) / 1000)
+  return s < 60 ? 'just now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : fmtWhen(t)
+}
+function renderSyncButton() {
+  const b = $('#lib-sync')
+  b.classList.toggle('syncing', !!(syncStatus.connected && syncStatus.syncing))
+  b.classList.toggle('error', !!(syncStatus.connected && syncStatus.error) || syncStatus.errorKind === 'auth')
+  b.title = !syncStatus.connected ? 'Sync between devices'
+    : syncStatus.error ? `Sync: ${syncStatus.error}` : syncStatus.lastSync ? `Synced ${ago(syncStatus.lastSync)}` : 'Sync'
+}
+function renderSyncDialog() {
+  const s = syncStatus
+  $('#sy-off').hidden = !!s.connected
+  $('#sy-on').hidden = !s.connected
+  if (!s.connected) {
+    if (!s.appKey) $('#sy-key-box').hidden = false
+    $('#sy-connect').hidden = !$('#sy-key-box').hidden
+    $('#sy-change-key').hidden = !s.appKey || !$('#sy-key-box').hidden || !$('#sy-code-box').hidden
+    $('#sy-off-hint').textContent = !s.appKey ? 'Your app key isn’t in Simply Reader’s code, so each device needs it once.'
+      : s.errorKind === 'auth' ? `${s.error} Your library here is unchanged.`
+      : 'Simply Reader gets a folder of its own in your Dropbox (Apps › your app’s name) and can’t see anything else there.'
+    $('#sy-off-hint').classList.toggle('error', s.errorKind === 'auth')
+    $('#sy-use-code').hidden = !s.appKey || api.platform === 'android' || !$('#sy-code-box').hidden || !$('#sy-key-box').hidden
+    return
+  }
+  $('#sy-last').textContent = s.busy || (s.syncing ? 'Syncing…' : s.lastSync ? `Synced ${ago(s.lastSync)}` : 'Not synced yet')
+  if (!s.syncing && $('#sy-status').textContent === 'Connected. Syncing…') $('#sy-status').textContent = ''
+  $('#sy-error').hidden = !s.error
+  $('#sy-error').classList.add('error')
+  $('#sy-error').textContent = s.error ? `The last sync failed: ${s.error}` : ''
+  if (document.activeElement !== $('#sy-name')) $('#sy-name').value = s.deviceName ?? ''
+  $('#sy-primary').checked = !!s.primary
+  const list = $('#sy-devices')
+  list.replaceChildren(...(s.devices ?? []).sort((a, b) => (b.me - a.me) || (b.writtenAt ?? 0) - (a.writtenAt ?? 0)).map(d => el('li', {},
+    el('span', { text: d.name || 'Device' }),
+    d.me ? el('span', { class: 'sy-tag', text: 'this device' }) : null,
+    d.primary ? el('span', { class: 'sy-tag', text: 'main' }) : null,
+    el('span', { class: 'sy-dev-meta', text: d.me ? '' : d.writtenAt ? `synced ${ago(d.writtenAt)}` : '' }))))
+  if (!list.children.length) list.append(el('li', { class: 'bk-meta', text: 'Only this device so far.' }))
+  const sp = s.space
+  $('#sy-space').textContent = sp?.allocated ? `Dropbox: ${fmtSize(sp.used)} of ${fmtSize(sp.allocated)} used` : ''
+  if (s.waiting) $('#sy-status').textContent = 'Some books removed on another device are waiting for your answer.'
+}
+function setSyncStatus(s) {
+  syncStatus = s ?? { connected: false }
+  renderSyncButton()
+  if ($('#sync-dialog').open) renderSyncDialog()
+}
+async function syncBusy(text, job) {
+  const dlg = $('#sync-dialog')
+  dlg.classList.add('busy')
+  $('#sy-status').textContent = text
+  try { return await job() }
+  catch (e) {
+    console.error(e)
+    $('#sy-status').textContent = String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
+    return undefined
+  } finally { dlg.classList.remove('busy') }
+}
+async function openSyncDialog() {
+  $('#sy-status').textContent = ''
+  $('#sy-key-box').hidden = true // a key change left open is dropped; shown again if there's no key
+  $('#sy-code-box').hidden = true
+  setSyncStatus(await api.sync.info())
+  renderSyncDialog()
+  $('#sync-dialog').showModal()
+  $('#sync-dialog').focus()
+}
+$('#lib-sync').onclick = openSyncDialog
+$('#sy-close').onclick = () => $('#sync-dialog').close()
+$('#sync-dialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close() })
+$('#sync-dialog').addEventListener('keydown', e => e.stopPropagation())
+$('#sync-dialog').addEventListener('close', () => { if (!syncStatus.connected) api.sync.cancel?.().catch(() => {}) })
+async function connectSync(mode) {
+  await syncBusy('Waiting for Dropbox… Allow Simply Reader in the page that opened.', async () => {
+    await flushAll()
+    const r = await api.sync.connect(mode)
+    if (r?.needCode) {
+      $('#sy-code-box').hidden = false
+      $('#sy-use-code').hidden = true
+      $('#sy-status').textContent = ''
+      $('#sy-code').value = ''
+      $('#sy-code').focus()
+      return
+    }
+    $('#sy-status').textContent = 'Connected. Syncing…'
+    setSyncStatus(await api.sync.info())
+    renderSyncDialog()
+  })
+}
+$('#sy-connect').onclick = () => connectSync(api.platform === 'android' ? 'code' : 'browser')
+$('#sy-use-code').onclick = () => connectSync('code')
+$('#sy-key-ok').onclick = () => syncBusy('Saving…', async () => {
+  const key = $('#sy-key').value.trim()
+  if (!key) return $('#sy-key').focus()
+  setSyncStatus(await api.sync.set({ appKey: key }))
+  $('#sy-key').value = ''
+  $('#sy-key-box').hidden = true
+  $('#sy-status').textContent = 'Key saved. Now connect Dropbox.'
+  renderSyncDialog()
+})
+$('#sy-key').addEventListener('keydown', e => { if (e.key === 'Enter') $('#sy-key-ok').click() })
+$('#sy-change-key').onclick = () => { $('#sy-key-box').hidden = false; renderSyncDialog(); $('#sy-key').focus() }
+$('#sy-code-ok').onclick = () => syncBusy('Connecting…', async () => {
+  const code = $('#sy-code').value.trim()
+  if (!code) { $('#sy-status').textContent = 'Paste the code from Dropbox first.'; return }
+  await api.sync.submitCode(code)
+  $('#sy-code-box').hidden = true
+  $('#sy-status').textContent = 'Connected. Syncing…'
+  setSyncStatus(await api.sync.info())
+  renderSyncDialog()
+})
+$('#sy-code').addEventListener('keydown', e => { if (e.key === 'Enter') $('#sy-code-ok').click() })
+$('#sy-now').onclick = () => syncBusy('Syncing…', async () => {
+  await flushAll()
+  setSyncStatus(await api.sync.now())
+  $('#sy-status').textContent = ''
+})
+$('#sy-name').addEventListener('change', async e => setSyncStatus(await api.sync.set({ name: e.target.value })))
+$('#sy-primary').onchange = async e => setSyncStatus(await api.sync.set({ primary: e.target.checked }))
+$('#sy-disconnect').onclick = () => syncBusy('', async () => {
+  if (!confirm('Stop syncing this device?\n\nThe library here stays as it is. Your other devices keep syncing with each other.')) return
+  setSyncStatus(await api.sync.disconnect({ removeDeviceFile: true }))
+  renderSyncDialog()
+})
+setInterval(() => { if (syncStatus.connected) { renderSyncButton(); if ($('#sync-dialog').open) renderSyncDialog() } }, 30000)
+
+// the open book's notes and bookmarks after another device changed them; the reader's working
+// copies would otherwise be saved over them with the next change
+async function reloadOpenNotes(entry) {
+  if (!view || !current || entry.id !== current.id) return
+  const theirs = new Map((entry.annotations ?? []).map(a => [a.value, a]))
+  for (const a of [...annotations]) {
+    const t = theirs.get(a.value)
+    if (!t || JSON.stringify({ ...a, index: undefined }) !== JSON.stringify({ ...t, index: undefined })) {
+      await eraseHighlight(a).catch(() => {})
+      annotations.splice(annotations.indexOf(a), 1)
+    }
+  }
+  const have = new Set(annotations.map(a => a.value))
+  for (const t of theirs.values()) {
+    if (have.has(t.value)) continue
+    const a = { ...t }
+    try { a.index = view.resolveNavigation(a.value)?.index } catch { a.index = -1 }
+    insertAnnotation(a)
+    await paintHighlight(a).catch(() => {})
+  }
+  bookmarks = [...(entry.bookmarks ?? [])]
+  renderHighlights(); renderBookmarks(); updateBookmarkButton()
+}
+
+async function onSyncEvent(ev) {
+  if (ev.type === 'status') return setSyncStatus(ev.status)
+  if (restoring) return
+  if (ev.type === 'library') {
+    const lib = await api.library.get()
+    const was = libCache
+    libCache = lib.books ?? {}
+    if (current && ev.changed?.includes(current.id) && libCache[current.id]) await reloadOpenNotes(libCache[current.id])
+    const moved = current && ev.moved?.find(m => m.id === current.id)
+    if (moved) {
+      const where = [moved.chapter, pct.format(moved.fraction ?? 0)].filter(Boolean).join(', ')
+      toast(`Read further on ${moved.device || 'another device'}: ${where}`, '', 12000, { label: 'Go there', run: () => {
+        const cfi = libCache[current?.id]?.cfi
+        if (cfi && view) view.goTo(cfi)
+      } })
+    }
+    if (document.body.dataset.view !== 'reader') renderLibrary()
+    const added = Object.keys(libCache).filter(id => !was[id]).length
+    if (added) toast(`${plural(added, 'book')} added from your other devices`)
+    if (ev.removed) toast(`${plural(ev.removed, 'book')} removed on your other devices`)
+  } else if (ev.type === 'stats') {
+    statsCache = await api.stats.get().catch(() => statsCache)
+    renderGoalStrip()
+    if ($('#stats-dialog').open) { renderGoals(); renderStats() }
+  } else if (ev.type === 'goals') {
+    goals = await api.goals.get().catch(() => goals)
+    renderGoalStrip()
+  } else if (ev.type === 'confirm-removal') {
+    const names = ev.books.slice(0, 5).map(t => `“${t}”`).join(', ') + (ev.books.length > 5 ? ` and ${ev.books.length - 5} more` : '')
+    const who = ev.devices?.length ? ev.devices.join(' and ') : 'Another device'
+    const ok = confirm(`${who} removed ${plural(ev.books.length, 'book')}: ${names}.\n\nRemove them here too? Choose Cancel to keep them on all your devices.`)
+    api.sync.answerRemoval(ok).catch(console.error)
+  }
+}
+if (api.sync) {
+  api.sync.onEvent(ev => onSyncEvent(ev).catch(console.error))
+  api.sync.info().then(setSyncStatus).catch(() => {})
+  // fetch what other devices did when the app comes back to the front
+  let lastPoke = 0
+  const poke = () => {
+    if (!syncOn() || Date.now() - lastPoke < 20000) return
+    lastPoke = Date.now()
+    api.sync.now().catch(() => {})
+  }
+  window.addEventListener('focus', poke)
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) poke()
+    else if (syncOn()) flushAll().then(() => api.sync.now()).catch(() => {}) // send this device's last page
+  })
+} else $('#lib-sync').hidden = true
 
 async function importPaths(paths) {
   const ids = await Promise.all(paths.map(p => api.bookId(p).catch(() => null)))
@@ -2170,6 +2380,8 @@ async function openBookNow(path) {
   await closeBookNow()
   showLoading('Opening…')
   let book = null
+  // the page this book was read to on another device (waits at most 2 s)
+  if (syncOn()) await api.sync.now(2000).catch(() => {})
   try {
     const [id, loaded] = await Promise.all([api.bookId(path), loadFile(path)])
     const { name, file } = loaded
@@ -2241,6 +2453,8 @@ async function openBookNow(path) {
     showView('reader')
     syncBookLayout() // the stage has its size only now that the reader is shown
     await view.init({ lastLocation: entry.cfi || null })
+    posReady = true
+    api.sync?.reading(path).catch(() => {})
     rememberOpenBook(path)
     schedulePagination(300)
     view.renderer.focusView?.()
@@ -2274,6 +2488,7 @@ async function closeBookNow() {
   if (bookPrefs && Object.keys(bookPrefs).length) { bookPrefs = {}; mergeSettings() }
   if (!view) return
   rememberOpenBook(null)
+  posReady = false
   pageAnim?.finish()
   flushReading()
   await flushPosition()
@@ -2284,6 +2499,7 @@ async function closeBookNow() {
   view.remove()
   try { book?.destroy?.() } catch (e) { console.error(e) }
   view = null; current = null; lastLoc = null; annotations = []; bookmarks = []; linkFollowed = false
+  api.sync?.reading(null).catch(() => {})
   // after the awaits: a relocate during them would otherwise carry this book's page into the next
   readFraction = null; readPage = null; readLayout = null; scrolledUnits = 0; jumping = 0; jumpGen++
   syncBookLayout()
@@ -2316,11 +2532,14 @@ async function backToLibrary() {
 
 // ----- position persistence
 let pendingPos = null
+let posReady = false // the book is shown at its saved page: later moves are the reader's
 const flushPositionSoon = debounce(flushPosition, 700)
 function queuePosition(data) {
   // a finish date travels with every position save, so it isn't lost with a failed one
   const finishedAt = libCache[current.id]?.finishedAt
   if (finishedAt) data.finishedAt = finishedAt
+  // a move the reader made stays marked until saved, though later reports replace this one
+  if (pendingPos?.path === current.path && pendingPos.data.posAt) data.posAt = true
   pendingPos = { path: current.path, data, stamp: stamp('pos', current.path) }
   flushPositionSoon()
 }
@@ -2374,6 +2593,9 @@ function onRelocate(e) {
   syncPageEdges(fraction)
   updatePageNumbers()
   sampleReadingSpeed(fraction)
+  // a move the reader made (a page turn, a jump), not one the first display or a new layout
+  // reported: sync passes it to the other devices as this book's latest page
+  const userMove = posReady && (jumping > 0 || layoutKey() === readLayout) && d.cfi !== libCache[current?.id]?.cfi
   noteReading(fraction)
   showTimeLeft(fraction, time)
   closeFootnote()
@@ -2381,7 +2603,7 @@ function onRelocate(e) {
   setCurrentTOC(tocItem?.href)
   updateBookmarkButton()
   if ($('#sel-pop').dataset.mode !== 'new') hideSelPop()
-  if (current) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now() })
+  if (current) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), ...(userMove ? { posAt: true } : {}) })
 }
 
 // ----- page numbers
