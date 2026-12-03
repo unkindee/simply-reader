@@ -3058,8 +3058,31 @@ function rectInWindow(doc, rect) {
     width: rect.width * o.k, height: rect.height * o.k }
 }
 
+// PDFs and comics on a touch screen: a sideways swipe turns the page (the book engine swipes
+// only flowing books; phones have no page arrows). Not with two fingers, not while zoomed in
+// (a swipe moves around the page), not when it selected text.
+function hookFxlSwipe(target, doc) {
+  let start = null
+  target.addEventListener('touchstart', e => {
+    const t = e.touches[0]
+    start = e.touches.length === 1 && view?.isFixedLayout ? { x: t.screenX, y: t.screenY, at: Date.now() } : null
+  }, { passive: true })
+  target.addEventListener('touchmove', e => { if (e.touches.length > 1) start = null }, { passive: true })
+  target.addEventListener('touchend', e => {
+    const s = start, t = e.changedTouches[0]
+    start = null
+    if (!s || !t || !view?.isFixedLayout || typeof S.pdfZoom === 'number' || anyOverlayOpen()) return
+    const dx = t.screenX - s.x, dy = t.screenY - s.y
+    if (Math.abs(dx) < 50 || Math.abs(dx) < Math.abs(dy) * 1.5 || Date.now() - s.at > 800) return
+    const sel = doc.getSelection()
+    if (sel && !sel.isCollapsed) return
+    turnPage(dx < 0 ? 'right' : 'left') // the finger moves left: the page on the right comes next
+  }, { passive: true })
+}
+hookFxlSwipe($('#stage'), document) // the margins around a page
+
 function onDocLoad({ detail: { doc, index } }) {
-  if (view?.isFixedLayout) attachFxlLayer(doc, index)
+  if (view?.isFixedLayout) { attachFxlLayer(doc, index); hookFxlSwipe(doc, doc) }
   else hookBookImages(doc)
   doc.addEventListener('keydown', handleKey)
   doc.addEventListener('wheel', handleWheel, { passive: false })

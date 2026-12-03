@@ -1094,6 +1094,11 @@ body[data-view="reader"] .bulk-bar { display: none; }
 .android .edge-nav .ic { width: 22px; height: 22px; }
 .android #stage .edge-nav:hover { opacity: .6; background: transparent; color: var(--muted); } /* a tap leaves :hover behind */
 .android #stage .edge-nav:active { opacity: 1; background: var(--surface-2); color: var(--text); }
+/* phones (under 600 px on the short side, Android's own phone/tablet line): no arrows; a swipe or
+   a tap near the edge turns the page. Tablets keep them */
+@media (max-width: 599px), (max-height: 599px) {
+  .android #stage .edge-nav { display: none; }
+}
 /* nothing appears on hover: the card's menu button is always there */
 .android .card .more { opacity: 1; }
 /* the empty library's buttons keep their labels, wrapping if they must */
