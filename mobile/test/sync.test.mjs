@@ -186,6 +186,38 @@ test('a custom cover travels; turning it off goes back to the book’s own', asy
   assert.equal(tab.byTitle('Alpha').customCover, false)
 })
 
+test('a custom cover chosen before sync was set up travels; a missing one is tried again', async () => {
+  const dbx2 = fakeDropbox(path.join(TMP, 'dropbox-covers'))
+  const laptop = device('Laptop2', { primary: true, dropbox: dbx2 })
+  const b = laptop.addBook('Gamma.epub', 'gamma contents')
+  fs.writeFileSync(path.join(laptop.dir, 'covers', b.id + '.jpg'), 'OLDJPEG')
+  b.customCover = true // chosen before sync existed: no record of its own
+  b.cover = `app://reader/__covers/${b.id}.jpg`
+  delete b.sync.cover
+  await laptop.connect()
+  const phone = device('Phone2', { primary: false, dropbox: dbx2 })
+  await phone.connect()
+  const g = phone.byTitle('Gamma')
+  assert.equal(g.customCover, true, 'the cover arrived')
+  assert.equal(fs.readFileSync(path.join(phone.dir, 'covers', g.id + '.jpg'), 'utf8'), 'OLDJPEG')
+  // a cover file missing from Dropbox: no cover yet, and tried again on the next sync
+  const h = laptop.addBook('Delta2.epub', 'delta2 contents')
+  await laptop.sync()
+  await phone.sync()
+  fs.writeFileSync(path.join(laptop.dir, 'covers', h.id + '.jpg'), 'NEWJPEG')
+  tick(); laptop.upsert(h.id, { customCover: true, cover: 'x' })
+  await laptop.sync()
+  const dir = path.join(TMP, 'dropbox-covers', 'v1', 'covers')
+  const coverFile = fs.readdirSync(dir).find(f => f.startsWith(laptop.byTitle('Delta2').hash))
+  fs.renameSync(path.join(dir, coverFile), path.join(TMP, 'hidden-cover'))
+  await phone.sync()
+  assert.notEqual(phone.byTitle('Delta2').customCover, true)
+  fs.renameSync(path.join(TMP, 'hidden-cover'), path.join(dir, coverFile))
+  await phone.sync()
+  assert.equal(phone.byTitle('Delta2').customCover, true, 'tried again')
+  assert.equal(fs.readFileSync(path.join(phone.dir, 'covers', phone.byTitle('Delta2').id + '.jpg'), 'utf8'), 'NEWJPEG')
+})
+
 test('large books go up in pieces', async () => {
   const big = crypto.randomBytes(8 * 1024 * 1024 + 12345)
   const p = path.join(pc.dir, 'books', 'Big.pdf')

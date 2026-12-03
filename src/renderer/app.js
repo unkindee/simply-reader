@@ -2268,6 +2268,8 @@ async function onSyncEvent(ev) {
     const was = libCache
     libCache = lib.books ?? {}
     if (current && ev.changed?.includes(current.id) && libCache[current.id]) await reloadOpenNotes(libCache[current.id])
+    // books that came from another device, or a cover turned off there: their own covers are made here
+    if (Object.values(libCache).some(b => !b.missing && !b.customCover && b.coverRes !== COVER_RES)) setTimeout(upgradeCovers, 3000)
     const moved = current && ev.moved?.find(m => m.id === current.id)
     if (moved) {
       const where = [moved.chapter, pct.format(moved.fraction ?? 0)].filter(Boolean).join(', ')

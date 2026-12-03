@@ -467,12 +467,11 @@ export function createSync(host) {
       dirty ||= p.dirty
       if (p.visible) changed.add(e.id)
       if (p.moved) moved.push(p.moved)
-      if (p.coverDue) coversDue.push([e, m.cover.v])
+      if (p.coverDue) coversDue.push([e, m.cover.v, p.coverWas])
     }
     // covers the user chose on another device
-    for (const [e, name] of coversDue) {
-      const tmp = await host.tempRef('cover.jpg')
-      if (await client.download(`${COVERS}/${name}`, tmp)) { await host.writeCover(e, tmp); changed.add(e.id); dirty = true }
+    for (const [e, name, was] of coversDue) {
+      if (await fetchCover(e, name, was)) changed.add(e.id)
     }
     if (dirty) await host.saveLibrary()
     await applyRemovals(removals, lib)
@@ -493,10 +492,7 @@ export function createSync(host) {
       })
       if (!e) continue
       const p = patchEntry(e, m)
-      if (p.coverDue) {
-        const tmpCover = await host.tempRef('cover.jpg')
-        if (await client.download(`${COVERS}/${m.cover.v}`, tmpCover)) await host.writeCover(e, tmpCover)
-      }
+      if (p.coverDue) await fetchCover(e, m.cover.v, p.coverWas)
       if (st.removed?.[hash]) delete st.removed[hash]
       changed.add(e.id)
       await host.saveLibrary()
@@ -505,12 +501,21 @@ export function createSync(host) {
     if (changed.size || moved.length) host.emit({ type: 'library', changed: [...changed], moved })
   }
 
+  // A cover chosen on another device. Not there (yet): the entry keeps its old record, so the
+  // next sync tries again.
+  async function fetchCover(e, name, was) {
+    const tmp = await host.tempRef('cover.jpg')
+    if (await client.download(`${COVERS}/${name}`, tmp)) { await host.writeCover(e, tmp); return true }
+    if (was) e.sync.cover = was; else delete e.sync.cover
+    return false
+  }
+
   // A merged book's values put into its local entry. dirty: a record changed (save the
   // library); visible: something the window shows changed; moved: the reading position moved;
   // coverDue: a cover chosen elsewhere is to be downloaded.
   function patchEntry(e, m) {
     const s = e.sync = { ...(e.sync ?? {}) }
-    const out = { dirty: false, visible: false, moved: null, coverDue: false }
+    const out = { dirty: false, visible: false, moved: null, coverDue: false, coverWas: s.cover ?? null }
     const take = (k, fn) => {
       const r = m[k]
       if (!r || sameRec(r, s[k])) return
@@ -612,8 +617,9 @@ export function createSync(host) {
     busy = ''
     const covers = st.covers ??= {}
     for (const e of Object.values(lib.books)) {
-      const r = e.sync?.cover
-      if (!e.hash || !e.customCover || !r || r.by !== host.me()) continue
+      // a cover chosen before sync has no record yet: the one deviceView announces it under
+      const r = e.sync?.cover ?? legacyRec(ctx())
+      if (!e.hash || !e.customCover || r.by !== host.me()) continue
       const name = coverName(e.hash, r)
       if (covers[e.hash] === name) continue
       const ref = await host.coverRef(e)
