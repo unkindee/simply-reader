@@ -4769,7 +4769,7 @@ function applyCapabilities() {
   if (!CAN.autoBackup) $('#bk-auto').closest('.bk-sec').hidden = true
   // the other effects turn a captured image of the page (see turnPage)
   if (!CAN.pageCapture) $$('#set-pageTurn option').forEach(o => { if (!['slide', 'none'].includes(o.value)) o.remove() })
-  if (api.platform === 'android') $('#set-bookLayout').closest('.set-row').title = 'Pages are shown as paper on a desk: an open book when two fit side by side'
+  if (api.platform === 'android') $('#set-bookLayout').closest('.row').title = 'Pages are shown as paper on a desk: an open book when two fit side by side'
   if (!CAN.dragDrop) $('#lib-empty p').textContent = 'Add EPUB, MOBI, AZW3, PDF, FB2 or CBZ books from this device, or'
   if (api.platform === 'android') {
     $('#edit-dialog .ed-hint').textContent = 'To change the cover, choose an image, or find one online.'
