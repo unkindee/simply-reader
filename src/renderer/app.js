@@ -55,40 +55,45 @@ const DEFAULTS = {
   pdfZoom: 'fit-page', pdfDark: false, // fixed-layout pages: 'fit-page' | 'fit-width' | scale number
 }
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
+// the page colours of each theme (bg is the theme's --bg in styles.css: the paper has no seam)
 const THEMES = {
-  light: { fg: '#1f1d1a', bg: '#fbfaf7', link: '#b4532a', dark: false },
-  sepia: { fg: '#4a3a2b', bg: '#f4ecd8', link: '#9b4a22', dark: false },
-  dark:  { fg: '#e0dcd4', bg: '#1d1d21', link: '#e59a68', dark: true },
-  black: { fg: '#c8c3bb', bg: '#000000', link: '#e59a68', dark: true },
+  light: { fg: '#1b1a18', bg: '#fdfdfb', link: '#2f5d8a', sel: '#d6d5cf', dark: false },
+  sepia: { fg: '#33291a', bg: '#f4ead3', link: '#3f5e78', sel: '#d9caa5', dark: false },
+  dark:  { fg: '#e0ded8', bg: '#1d1e22', link: '#8fb5e3', sel: '#4b4e59', dark: true },
+  black: { fg: '#c9c7c1', bg: '#000000', link: '#7fa6d6', sel: '#3a3b42', dark: true },
 }
-const HL = { yellow: '#f5c84c', green: '#6fcf8a', blue: '#64a8f0', pink: '#f080ac' }
+const HL = { yellow: '#f2c94c', green: '#6fcf8e', blue: '#6aa9f0', pink: '#ee8bb5' }
 const FINISHED = 0.995 // reading progress treated as "finished"
 const inProgress = b => !!b.lastOpened && (b.fraction ?? 0) > 0 && (b.fraction ?? 0) < FINISHED
 let S = { ...DEFAULTS }
 
 // fonts bundled with the app; declared inside each book page (pages are separate documents)
+// [family, file path base, faces: [file suffix, weight, style]]; .ttf files, or .woff2 for variable fonts
 const BUNDLED_FONTS = [
   ['Atkinson Hyperlegible', 'atkinson-hyperlegible/AtkinsonHyperlegible', [
-    ['Regular', 400, 'normal'], ['Italic', 400, 'italic'], ['Bold', 700, 'normal'], ['BoldItalic', 700, 'italic']]],
+    ['Regular.ttf', 400, 'normal'], ['Italic.ttf', 400, 'italic'], ['Bold.ttf', 700, 'normal'], ['BoldItalic.ttf', 700, 'italic']]],
+  ['Literata', 'literata/Literata', [['Variable.woff2', '200 900', 'normal'], ['Italic-Variable.woff2', '200 900', 'italic']]],
 ]
 const fontURL = new Map() // file path -> URL used in @font-face (an in-memory blob once loaded)
-const buildFontFaceCSS = () => BUNDLED_FONTS.flatMap(([family, base, faces]) => faces.map(([file, weight, style]) => {
-  const rel = `fonts/${base}-${file}.ttf`
+const fontFile = (base, file) => `fonts/${base}-${file}`
+const fontFormat = rel => rel.endsWith('.woff2') ? ['woff2', 'font/woff2'] : ['truetype', 'font/ttf']
+const buildFontFaceCSS = family => BUNDLED_FONTS.filter(([f]) => f === family).flatMap(([, base, faces]) => faces.map(([file, weight, style]) => {
+  const rel = fontFile(base, file)
   const url = fontURL.get(rel) ?? new URL(rel, import.meta.url).href
-  return `@font-face { font-family: '${family}'; src: url("${url}") format("truetype"); font-weight: ${weight}; font-style: ${style}; font-display: block; }`
+  return `@font-face { font-family: '${family}'; src: url("${url}") format("${fontFormat(rel)[0]}"); font-weight: ${weight}; font-style: ${style}; font-display: block; }`
 })).join('\n')
-let fontFaceCSS = buildFontFaceCSS()
+// the @font-face rules a book page needs for the chosen font, if it is one of the bundled ones
+const bundledFontCSS = fam => fam ? BUNDLED_FONTS.filter(([f]) => firstFamily(fam) === f).map(([f]) => buildFontFaceCSS(f)).join('\n') : ''
 // Every book page is its own document and would re-request the font files; reading them
 // once into blob URLs makes each page (and the background page count) load them instantly.
 async function preloadBundledFonts() {
   await Promise.all(BUNDLED_FONTS.flatMap(([, base, faces]) => faces.map(async ([file]) => {
-    const rel = `fonts/${base}-${file}.ttf`
+    const rel = fontFile(base, file)
     try {
       const blob = await (await fetch(new URL(rel, import.meta.url))).blob()
-      fontURL.set(rel, URL.createObjectURL(new Blob([blob], { type: 'font/ttf' })))
+      fontURL.set(rel, URL.createObjectURL(new Blob([blob], { type: fontFormat(rel)[1] })))
     } catch (e) { console.error('font preload failed', rel, e) }
   })))
-  fontFaceCSS = buildFontFaceCSS()
 }
 
 const bookCSS = s => {
@@ -96,7 +101,7 @@ const bookCSS = s => {
   const fam = s.fontFamily !== 'publisher' ? s.fontFamily : null
   return `
 @namespace epub "http://www.idpf.org/2007/ops";
-${fam?.includes('Atkinson') ? fontFaceCSS : ''}
+${bundledFontCSS(fam)}
 html { color-scheme: ${t.dark ? 'dark' : 'light'}; font-size: ${s.fontSize}px !important; }
 html, body { color: ${t.fg} !important; background: ${t.bg} !important; }
 body { line-height: ${s.lineHeight}; }
@@ -115,7 +120,7 @@ ${s.override ? `body *:not(img):not(svg):not(svg *):not(image):not(video) {
 }` : ''}
 a:link, a:visited, a:link *, a:visited * { color: ${t.link} !important; }
 ${t.dark ? 'img { filter: brightness(.9); }' : ''}
-::selection { background: ${t.link}55; }
+::selection { background: ${t.sel}; }
 pre { white-space: pre-wrap !important; }
 aside[epub|type~="endnote"], aside[epub|type~="footnote"],
 aside[epub|type~="note"], aside[epub|type~="rearnote"] { display: none; }
@@ -168,23 +173,27 @@ function storeBookPrefs() {
   saveBookPrefsSoon()
   syncScopeUI()
 }
-// with a book open, its settings change only for that book
+// With a book open, its settings change only for that book, unless "Apply changes to: All
+// books" is chosen: then they change the defaults, which every book you haven't adjusted follows.
+let scopeAll = false
 function assignSetting(k, v) {
-  if (current && BOOK_KEYS.includes(k)) {
+  if (current && BOOK_KEYS.includes(k) && !scopeAll) {
     if (v === G[k]) delete bookPrefs[k]; else bookPrefs[k] = v
     storeBookPrefs()
   } else {
     G[k] = v
     saveSettings()
+    if (current && k in bookPrefs) { delete bookPrefs[k]; storeBookPrefs() }
   }
   mergeSettings()
 }
 function syncScopeUI() {
   const own = !!current && Object.keys(bookPrefs).length > 0
-  $('#set-scope-note').textContent = !current ? '' : own
-    ? 'This book has its own settings.' : 'This book uses your default settings. Changes apply to this book only.'
-  $('#set-make-default').hidden = !own
-  $('#set-reset').textContent = own ? 'Reset this book' : 'Restore original defaults'
+  $('#set-scope-row').hidden = !current
+  $$('#set-scope button').forEach(b => b.classList.toggle('active', (b.dataset.scope === 'all') === scopeAll))
+  $('#set-scope-note').textContent = !current ? 'Changes apply to every book you haven’t adjusted.'
+    : scopeAll ? 'Changes become your defaults for every book you haven’t adjusted.' : ''
+  $('#set-reset').textContent = own ? 'Reset this book to your defaults' : !current || scopeAll ? 'Restore the original settings' : ''
   $('#set-reset').title = own ? 'Go back to your default settings for this book' : 'Restore the settings Simply Reader came with'
 }
 
@@ -192,7 +201,7 @@ function syncScopeUI() {
 function configureRenderer(r, flow) {
   r.setAttribute('flow', flow)
   r.setAttribute('gap', S.gap + '%')
-  r.setAttribute('margin', bookLayoutOn ? BOOK_MARGIN : '28px')
+  r.setAttribute('margin', marginFor(flow))
   r.setAttribute('max-inline-size', S.maxWidth + 'px')
   r.setAttribute('max-column-count', String(S.columns))
   r.setStyles?.(bookCSS(S))
@@ -237,9 +246,18 @@ const setSetting = (k, v) => { assignSetting(k, v); applySettings() }
 
 // segmented controls: setting key -> [container, value parser]
 const SEGMENTS = {
-  flow: ['#set-flow', String], columns: ['#set-columns', Number], pdfZoom: ['#set-pdfFit', String],
+  pdfZoom: ['#set-pdfFit', String],
 }
-const CHECKBOXES = ['justify', 'hyphenate', 'override', 'pageNumbers', 'pdfDark', 'bookLayout']
+const CHECKBOXES = ['justify', 'hyphenate', 'override', 'pageNumbers', 'pdfDark', 'bookLayout', 'footerAuto']
+// "One page", "Two pages" and "Scroll" are one choice made of two settings: flow and columns
+const layoutChoice = () => S.flow === 'scrolled' ? 'scroll' : +S.columns === 1 ? 'one' : 'two'
+function setLayoutChoice(v) {
+  if (v === 'scroll') return setSetting('flow', 'scrolled')
+  assignSetting('flow', 'paginated')
+  setSetting('columns', v === 'one' ? 1 : 2)
+}
+// a slider's filled part (the track is drawn in CSS from --p)
+const fillRange = input => input.style.setProperty('--p', ((input.value - input.min) / (input.max - input.min) * 100).toFixed(1) + '%')
 
 // Font menu. Windows has the fonts listed in index.html. Elsewhere (Linux) installed fonts
 // vary by distribution, so the menu lists the candidates below that are actually there. The
@@ -275,8 +293,8 @@ function listInstalledFonts() {
     return el('option', { value, text: FONT_LABELS[firstFamily(value)] ?? firstFamily(value) })
   }
   const sel = $('#set-font')
-  const keep = value => [...sel.options].find(o => o.value === value || (value === 'atkinson' && o.value.includes('Atkinson')))
-  sel.replaceChildren(keep('publisher'), ...FONT_CANDIDATES.serif.map(pick).filter(Boolean), keep('atkinson'),
+  const keep = value => [...sel.options].find(o => o.value === value || (value === 'atkinson' && o.value.includes('Atkinson')) || (value === 'literata' && o.value.startsWith('Literata')))
+  sel.replaceChildren(keep('publisher'), keep('literata'), ...FONT_CANDIDATES.serif.map(pick).filter(Boolean), keep('atkinson'),
     ...[...FONT_CANDIDATES.sans, ...FONT_CANDIDATES.mono].map(pick).filter(Boolean))
 }
 // a font chosen on another computer (in a restored backup) that this one doesn't list
@@ -297,6 +315,8 @@ function syncSettingsUI() {
   $('#set-lineHeight').value = S.lineHeight; $('#out-lineHeight').value = (+S.lineHeight).toFixed(2)
   $('#set-gap').value = S.gap; $('#out-gap').value = S.gap + '%'
   $('#set-maxWidth').value = S.maxWidth; $('#out-maxWidth').value = S.maxWidth
+  for (const k of ['lineHeight', 'gap', 'maxWidth']) fillRange($('#set-' + k))
+  $$('#set-layout button').forEach(b => b.classList.toggle('active', b.dataset.val === layoutChoice()))
   for (const [k, [sel, parse]] of Object.entries(SEGMENTS))
     $$(sel + ' button').forEach(b => b.classList.toggle('active', parse(b.dataset.val) === parse(S[k])))
   for (const k of CHECKBOXES) $('#set-' + k).checked = !!S[k]
@@ -329,7 +349,8 @@ function initSettingsUI() {
   $$('[data-step]').forEach(b => b.onclick = () => changeFontSize(+b.dataset.dir))
   // sliders fire many input events per second while dragging: restyle the book once per frame
   for (const k of ['lineHeight', 'gap', 'maxWidth'])
-    $('#set-' + k).oninput = e => { assignSetting(k, +e.target.value); applySettingsPerFrame() }
+    $('#set-' + k).oninput = e => { assignSetting(k, +e.target.value); fillRange(e.target); applySettingsPerFrame() }
+  $$('#set-layout button').forEach(b => b.onclick = () => setLayoutChoice(b.dataset.val))
   for (const [k, [sel, parse]] of Object.entries(SEGMENTS))
     $$(sel + ' button').forEach(b => b.onclick = () => setSetting(k, parse(b.dataset.val)))
   $$('[data-zoom]').forEach(b => b.onclick = () => zoomStep(+b.dataset.zoom))
@@ -340,13 +361,20 @@ function initSettingsUI() {
     else { G = { ...DEFAULTS, theme: G.theme }; saveSettings() }
     mergeSettings(); applySettings()
   }
-  $('#set-make-default').onclick = () => {
-    G = { ...G, ...bookPrefs } // books you haven't adjusted follow the new defaults
-    bookPrefs = {}
-    saveSettings(); storeBookPrefs()
-    mergeSettings(); applySettings()
-    toast('These settings are now the default for your books')
-  }
+  $$('#set-scope button').forEach(b => b.onclick = () => {
+    const all = b.dataset.scope === 'all'
+    if (all === scopeAll) return
+    scopeAll = all
+    // this book's own settings become the defaults, so it looks the same and others follow it
+    if (all && current && Object.keys(bookPrefs).length) {
+      G = { ...G, ...bookPrefs }
+      bookPrefs = {}
+      saveSettings(); storeBookPrefs()
+      mergeSettings(); applySettings()
+      toast('This book’s settings are now your defaults')
+    }
+    syncScopeUI()
+  })
 }
 const changeFontSize = dir => setSetting('fontSize', Math.min(40, Math.max(10, S.fontSize + dir)))
 // Ctrl+wheel / Ctrl+= / Ctrl+- / Ctrl+0: zoom fixed-layout pages, resize reflowable text
@@ -554,9 +582,9 @@ function coverEl(b) {
   let h = 0
   for (const c of b.title ?? '') h = (h * 31 + c.charCodeAt(0)) >>> 0
   const hue = h % 360
-  const c = el('div', { class: 'cover generated' },
+  const c = el('div', { class: 'cover generated' }, el('div', { class: 'g-in' },
     el('div', { class: 'g-title', text: b.title }),
-    el('div', { class: 'g-author', text: b.author }))
+    el('div', { class: 'g-author', text: b.author })))
   c.style.background = `linear-gradient(160deg, hsl(${hue} 42% 38%), hsl(${(hue + 40) % 360} 45% 22%))`
   return c
 }
@@ -582,34 +610,25 @@ function renderLibrary() {
   $('#lib-empty').hidden = total > 0
   $('#lib-toolbar').hidden = total === 0
 
-  // "continue reading" hero
-  const cont = $('#continue')
-  const last = !q && Object.values(libCache)
-    .filter(b => b.lastOpened && !b.missing && (b.fraction ?? 0) < FINISHED)
-    .sort((a, b) => b.lastOpened - a.lastOpened)[0]
-  cont.hidden = !last
-  cont.replaceChildren()
-  if (last) {
-    cont.append(coverEl(last), el('div', {},
-      el('div', { class: 'kicker', text: 'Continue reading' }),
-      el('h3', { text: last.title }),
-      el('div', { class: 'meta', text: [last.author, last.chapter].filter(Boolean).join(' · ') }),
-      el('div', { class: 'bar-wrap' },
-        el('div', { class: 'pbar' }, el('i', { style: `width:${(last.fraction ?? 0) * 100}%` })),
-        el('div', { class: 'pmeta', text: `${pct.format(last.fraction ?? 0)} read` }))))
-    cont.onclick = () => openBook(last.path)
-    cont.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openBook(last.path) } }
-  }
+  // the top of the library is the book you're in, with your other books in progress beside it
+  const reading = Object.values(libCache)
+    .filter(b => b.lastOpened && !b.missing && inProgress(b))
+    .sort((a, b) => b.lastOpened - a.lastOpened)
+  const last = !q && libPage === 'books' ? reading[0] ?? Object.values(libCache)
+    .filter(b => b.lastOpened && !b.missing && (b.fraction ?? 0) < FINISHED).sort((a, b) => b.lastOpened - a.lastOpened)[0] : null
+  $('#lib-desk').hidden = !last
+  renderContinue(last)
+  renderAlsoReading(last ? reading.filter(b => b !== last).slice(0, 3) : [])
   renderGoalStrip()
 
   const grid = $('#lib-grid')
   grid.replaceChildren()
   const label = $('#lib-label')
   label.hidden = total === 0
-  label.textContent = q ? plural(books.length, 'match', 'matches')
-    : libFilter === 'all' ? `Library · ${plural(total, 'book')}` : `${filter.name} · ${plural(books.length, 'book')}`
-  $('#lib-stats').hidden = total === 0
-  if (!books.length && total) grid.replaceChildren(el('div', { class: 'empty-note', text: q ? 'No books match your search.' : 'No books here yet.' }))
+  $('#lib-label-name').textContent = q ? 'Search results' : filter.name
+  $('#lib-label-n').textContent = q ? plural(books.length, 'match', 'matches') : String(books.length)
+  if (!books.length && total) grid.replaceChildren(el('div', { class: 'empty-note', text: q ? 'No books match your search.'
+    : libFilter.startsWith('c:') ? 'No books here yet. Right-click a book and choose Collections… to add it.' : 'No books here yet.' }))
   $$('#lib-mode button').forEach(b => b.classList.toggle('active', b.dataset.mode === libMode))
   hideShelfTip()
   if (libMode === 'shelf') { clearListSelection(); grid.className = ''; if (books.length) renderShelf(books); return }
@@ -618,21 +637,77 @@ function renderLibrary() {
   grid.className = 'grid'
 
   for (const b of books) {
-    const f = b.fraction ?? 0
-    const card = el('div', { class: 'card' + (b.missing ? ' missing' : ''), tabindex: '0', title: b.missing ? `File not found:\n${b.path}` : b.path })
-    const badge = b.missing ? 'MISSING' : !b.lastOpened ? 'NEW' : f >= FINISHED ? 'FINISHED' : null
-    if (badge) card.append(el('span', { class: 'badge' + (badge === 'NEW' ? ' new' : ''), text: badge }))
+    const card = el('div', { class: 'card' + (b.missing ? ' missing' : '') + (infoBook?.id === b.id ? ' chosen' : ''), tabindex: '0', title: b.missing ? `File not found:\n${b.path}` : b.path })
+    card.dataset.id = b.id
     const more = el('button', { class: 'more', title: 'More', 'aria-label': 'More options' }, icon('i-dots'))
     more.onclick = e => { e.stopPropagation(); showCardMenu(b, more.getBoundingClientRect()) }
     more.onkeydown = e => e.stopPropagation() // Enter opens the menu, not the book
     card.append(more, coverEl(b),
       el('div', { class: 'title', text: b.title }),
-      el('div', { class: 'author', text: b.author || b.format || '' }))
-    if (inProgress(b))
-      card.append(el('div', { class: 'pbar' }, el('i', { style: `width:${f * 100}%` })))
+      el('div', { class: 'author', text: b.author || b.format || '' }),
+      bookState(b))
     bindBookActions(card, b)
     grid.append(card)
   }
+}
+
+// a book's state as a line of text under its cover: the red thread and how far, or a word
+const thread = f => el('div', { class: 'pbar' }, el('i', { style: `width:${(Math.min(1, Math.max(0, f)) * 100).toFixed(1)}%` }))
+const shortDate = t => {
+  const d = new Date(t)
+  return d.toLocaleDateString('en', { month: 'short', day: 'numeric', year: d.getFullYear() === new Date().getFullYear() ? undefined : 'numeric' })
+}
+function bookState(b) {
+  const f = b.fraction ?? 0
+  if (b.missing) return el('div', { class: 'state missing', text: 'File missing' })
+  if (inProgress(b)) return el('div', { class: 'state' }, thread(f), el('span', { text: pct.format(f) }))
+  if (f >= FINISHED) return el('div', { class: 'state', text: b.finishedAt ? `Finished ${shortDate(b.finishedAt)}` : 'Finished' })
+  return el('div', { class: 'state', text: 'Not started' })
+}
+// "earlier today", "yesterday", "on Tuesday", "on Nov 3"
+const whenRead = t => {
+  const d = new Date(t), now = new Date()
+  const days = Math.round((new Date(now.toDateString()) - new Date(d.toDateString())) / 864e5)
+  return days <= 0 ? 'earlier today' : days === 1 ? 'yesterday' : days < 7 ? `on ${d.toLocaleDateString('en', { weekday: 'long' })}` : `on ${shortDate(t)}`
+}
+// minutes left in a book at your reading speed
+const bookTimeLeft = b => b.length ? (b.length * (1 - (b.fraction ?? 0))) / readingSpeed() : null
+
+function renderContinue(b) {
+  const cont = $('#continue')
+  cont.replaceChildren()
+  if (!b) return
+  const f = b.fraction ?? 0
+  const open = () => openBook(b.path)
+  const cover = el('div', { class: 'now-cover', title: `Continue reading “${b.title}”` }, coverEl(b), thread(f))
+  cover.onclick = open
+  const go = el('button', { class: 'btn primary', type: 'button', text: f > 0 ? 'Continue reading' : 'Start reading' })
+  go.onclick = open
+  const left = bookTimeLeft(b)
+  const excerpt = b.excerpt?.cfi && b.excerpt.cfi === b.cfi ? b.excerpt.text : ''
+  const ch = b.chapter?.trim()
+  const chapter = !ch ? '' : /^[\divxlcdm]+\.?$/i.test(ch) ? `chapter ${ch.replace(/\.$/, '')}`
+    : /^(chapter|part|book|letter|section|act|canto|volume|stave)\b/i.test(ch) ? ch : `“${ch}”`
+  const where = chapter ? `You stopped in ${chapter}, ${whenRead(b.lastOpened)}${excerpt ? ':' : '.'}`
+    : excerpt ? `You stopped here ${whenRead(b.lastOpened)}:` : ''
+  cont.append(cover, el('div', { class: 'now-text' },
+    el('h1', { text: b.title }),
+    el('p', { class: 'by', text: b.author || '' }),
+    where ? el('p', { class: 'where', text: where }) : null,
+    excerpt ? el('blockquote', { text: `“${excerpt}”` }) : null,
+    el('div', { class: 'go' }, go, el('span', { text: [f > 0 ? `${pct.format(f)} read` : null, left && f > 0 ? `${fmtMin(left)} left` : null].filter(Boolean).join(', ') }))))
+  cover.oncontextmenu = e => { e.preventDefault(); showCardMenu(b, { left: e.clientX, top: e.clientY, bottom: e.clientY, right: e.clientX }) }
+}
+function renderAlsoReading(books) {
+  const box = $('#also-reading')
+  box.hidden = !books.length
+  if (!books.length) return box.replaceChildren()
+  box.replaceChildren(el('h2', { text: 'Also reading' }), ...books.map(b => {
+    const row = el('div', { class: 'also-item', tabindex: '0', role: 'button', title: b.title },
+      coverEl(b), el('b', { text: b.title }), el('span', { text: pct.format(b.fraction ?? 0) }), thread(b.fraction ?? 0))
+    bindBookActions(row, b)
+    return row
+  }))
 }
 
 // ----- list view: one row per book with its details
@@ -746,8 +821,12 @@ $('#bulk-clear').onclick = clearListSelection
 $('#bulk-remove').onclick = removeSelected
 
 // open on click / Enter, context menu at the pointer (used by covers and spines)
+// while the book info sheet is open beside the library, a click shows that book's info instead
+// (double-click or Enter opens it), so you can look through several books
+const sheetDocked = () => document.body.classList.contains('sheet-docked')
 function bindBookActions(node, b, beforeMenu) {
-  node.onclick = () => openBook(b.path)
+  node.onclick = () => sheetDocked() ? openBookInfo(b) : openBook(b.path)
+  node.ondblclick = () => { if (sheetDocked()) openBook(b.path) }
   node.onkeydown = e => { if (e.key === 'Enter') openBook(b.path) }
   node.oncontextmenu = e => {
     e.preventDefault()
@@ -1142,7 +1221,14 @@ async function openBookInfo(b) {
   // a missing book can't be read: show what's known instead of "Reading the book…"
   renderBookInfo(b, b.info?.v === INFO_V ? b.info : b.missing ? b.info ?? {} : null)
   const dlg = $('#info-dialog')
-  if (!dlg.open) dlg.showModal()
+  // in the library the sheet sits beside the books, which reflow, and stays open while you look
+  // through others; over the reader it's modal
+  const inLibrary = document.body.dataset.view === 'library'
+  if (dlg.open && dlg.matches(':modal') === inLibrary) dlg.close()
+  if (!dlg.open) inLibrary ? dlg.show() : dlg.showModal()
+  document.body.classList.toggle('sheet-docked', inLibrary)
+  $$('#lib-grid .card').forEach(c => c.classList.toggle('chosen', c.dataset.id === b.id))
+  dlg.scrollTop = 0
   dlg.focus()
   if (b.info?.v === INFO_V || b.missing) return
   try {
@@ -1187,32 +1273,33 @@ function renderBookInfo(b, info) {
   $('#info-cover').replaceChildren(coverEl(b))
   $('#info-title').textContent = b.title
   $('#info-author').textContent = b.author || 'Unknown author'
-  const year = publishedText(info.published).match(/\d{4}/)?.[0]
-  $('#info-sub').textContent = [b.format, year, info.language && languageName(info.language)].filter(Boolean).join(' · ')
   const f = b.fraction ?? 0
+  const lastOpened = t => { const w = whenRead(t); return w === 'earlier today' ? 'today' : w.replace(/^on /, '') }
+  $('#info-thread').replaceChildren(...(inProgress(b) ? [thread(f)] : []))
   $('#info-progress').textContent = b.finishedAt || f >= FINISHED ? `Finished${b.finishedAt ? ' ' + dateFmt.format(b.finishedAt) : ''}`
-    : b.lastOpened && f > 0 ? `${pct.format(f)} read · last opened ${dateFmt.format(b.lastOpened)}` : 'Not started'
+    : b.lastOpened && f > 0 ? `${pct.format(f)} read, last opened ${lastOpened(b.lastOpened)}` : 'Not started'
 
   // pages: fixed pages for PDFs/comics, the count at your layout once paginated, else an estimate
   const pages = info.fixedPages ? [fmtNum(info.fixedPages), 'pages']
-    : layoutPages ? [fmtNum(layoutPages), 'pages', isCurrent ? 'at your current text size and layout' : 'at the text size and layout you last read it in']
-    : info.words ? ['~' + fmtNum(Math.max(1, Math.round(info.words / WORDS_PER_PAGE))), 'pages', `estimated at ${WORDS_PER_PAGE} words a page`]
+    : layoutPages ? [fmtNum(layoutPages), 'pages at your text size', isCurrent ? 'At your current text size and layout' : 'At the text size and layout you last read it in']
+    : info.words ? ['~' + fmtNum(Math.max(1, Math.round(info.words / WORDS_PER_PAGE))), 'pages', `Estimated at ${WORDS_PER_PAGE} words a page`]
     : [loading ? '…' : '—', 'pages']
-  const words = info.words ? [fmtNum(info.words), 'words'] : [loading ? '…' : '—', 'words', loading ? 'counting…' : info.fixedPages ? 'not available for this format' : '']
-  const time = [spent >= 60000 ? fmtDuration(spent) : spent ? '<1 min' : '0 min', 'time spent reading']
+  const words = info.words ? [fmtNum(info.words), 'words'] : [loading ? '…' : '—', 'words', loading ? 'Counting…' : info.fixedPages ? 'Not available for this format' : '']
+  const time = [spent >= 60000 ? fmtDuration(spent) : spent ? '<1 min' : '0 min', 'spent reading']
   const hl = [fmtNum(notes.length), notes.length === 1 ? 'highlight' : 'highlights',
-    [withNote && plural(withNote, 'note'), marks.length && plural(marks.length, 'bookmark')].filter(Boolean).join(' · ')]
+    [withNote && plural(withNote, 'note'), marks.length && plural(marks.length, 'bookmark')].filter(Boolean).join(', ')]
   $('#info-stats').replaceChildren(...[pages, words, time, hl].map(([v, label, hint]) =>
     el('div', { class: 'info-stat', title: hint || '' },
-      el('div', { class: 'is-val', text: v }), el('div', { class: 'is-label', text: label }),
-      hint ? el('div', { class: 'is-hint', text: hint }) : '')))
+      el('div', { class: 'is-val', text: v }), el('div', { class: 'is-label', text: label }))))
 
+  const year = publishedText(info.published)
   const rows = [
-    ['Series', info.series], ['Publisher', info.publisher], ['Published', publishedText(info.published)],
+    ['Collections', collectionsOf(b).length ? collectionsOf(b).map(c => el('span', { class: 'chip', text: c })) : null],
+    ['Series', info.series], ['Publisher', info.publisher], ['Published', year],
     ['Language', info.language && languageName(info.language)], ['Subjects', info.subjects?.join(', ')],
-    ['ISBN', info.isbn], ['File', baseName(b.originalPath ?? b.path) + (b.missing ? ' (missing)' : '')],
+    ['ISBN', info.isbn], ['Format', b.format], ['File', baseName(b.originalPath ?? b.path) + (b.missing ? ' (missing)' : '')],
   ].filter(([, v]) => v)
-  $('#info-details').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]))
+  $('#info-details').replaceChildren(...rows.flatMap(([k, v]) => [el('dt', { text: k }), Array.isArray(v) ? el('dd', {}, ...v) : el('dd', { text: v })]))
 
   const desc = $('#info-desc')
   desc.replaceChildren(...(info.description ? info.description.split('\n\n').map(p => el('p', { text: p }))
@@ -1220,10 +1307,20 @@ function renderBookInfo(b, info) {
   $('#info-open').textContent = isCurrent ? 'Back to the book' : b.lastOpened && f > 0 && f < FINISHED ? 'Continue reading' : 'Read'
   $('#info-open').disabled = !!b.missing && !isCurrent
 }
-$('#info-close').onclick = () => $('#info-dialog').close()
-$('#info-dialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close() })
-$('#info-dialog').addEventListener('keydown', e => e.stopPropagation())
-$('#info-dialog').addEventListener('close', () => { infoBook = null; if (current) view?.renderer.focusView?.() })
+function closeInfoSheet() { if ($('#info-dialog').open) $('#info-dialog').close() }
+$('#info-close').onclick = closeInfoSheet
+// a click on the backdrop (modal, over the reader) closes it
+$('#info-dialog').addEventListener('click', e => { if (e.target === e.currentTarget && e.currentTarget.matches(':modal')) e.currentTarget.close() })
+$('#info-dialog').addEventListener('keydown', e => {
+  e.stopPropagation()
+  if (e.key === 'Escape' && !e.currentTarget.matches(':modal')) { e.preventDefault(); closeInfoSheet() }
+})
+$('#info-dialog').addEventListener('close', () => {
+  infoBook = null
+  document.body.classList.remove('sheet-docked')
+  $$('#lib-grid .card.chosen').forEach(c => c.classList.remove('chosen'))
+  if (current) view?.renderer.focusView?.()
+})
 $('#info-open').onclick = () => {
   const b = infoBook
   $('#info-dialog').close()
@@ -1512,33 +1609,78 @@ function setLibFilter(f) {
   renderLibrary()
 }
 
+// The rail lists what the library can show: reading state, your collections, your stats.
+// A collection exists while books are in it; one just named here waits (empty) until a book is added.
+const newCollections = new Set()
+let libPage = 'books' // 'books' | 'stats'
+function setLibPage(page) {
+  if (libPage === page) return
+  libPage = page
+  $('#lib-main').hidden = page !== 'books'
+  $('#stats-page').hidden = page !== 'stats'
+  if (page === 'stats') { closeInfoSheet(); goalEditing = null; renderGoals(); renderStats(); $('#stats-page').scrollTop = 0 }
+  renderFilters()
+}
 function renderFilters() {
   const nav = $('#lib-filters')
   const books = Object.values(libCache)
-  nav.hidden = books.length === 0
-  if (nav.hidden) return
-  const names = allCollections()
-  // a collection that no longer has books, or a removed smart filter, falls back to all
+  const names = [...new Set([...allCollections(), ...newCollections])].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }))
+  // a collection that no longer exists, or a removed smart filter, falls back to all
   if (libFilter.startsWith('c:') ? !names.includes(libFilter.slice(2)) : !SMART_FILTERS[libFilter]) libFilter = 'all'
-  const chip = (key, name, n) => {
-    const b = el('button', { class: 'chip' + (libFilter === key ? ' active' : ''), type: 'button', 'aria-pressed': String(libFilter === key) },
-      el('span', { text: name }), el('span', { class: 'n', text: String(n) }))
-    b.onclick = () => setLibFilter(key)
+  const item = (key, name, n, iconId) => {
+    const on = libPage === 'books' ? libFilter === key : key === 'stats'
+    const b = el('button', { class: 'nav' + (on ? ' on' : ''), type: 'button', 'aria-current': on ? 'page' : null },
+      iconId ? icon(iconId) : null, el('span', { text: name }), n != null ? el('em', { text: String(n) }) : null)
+    b.onclick = () => {
+      if (key === 'stats') return setLibPage('stats')
+      if (libPage !== 'books') setLibPage('books')
+      setLibFilter(key)
+    }
     return b
   }
   const out = []
-  for (const [key, f] of Object.entries(SMART_FILTERS)) {
-    const n = books.filter(f.test).length
-    if (key === 'all' || n || libFilter === key) out.push(chip(key, f.name, n))
-  }
-  if (names.length) out.push(el('span', { class: 'chip-sep' }))
-  for (const name of names) {
-    const c = chip('c:' + name, name, books.filter(b => collectionsOf(b).includes(name)).length)
-    c.title = 'Right-click to rename or delete'
-    c.oncontextmenu = e => { e.preventDefault(); openChipMenu(name, c, e) }
-    out.push(c)
+  if (books.length) {
+    for (const [key, f] of Object.entries(SMART_FILTERS)) {
+      const n = books.filter(f.test).length
+      if (key === 'all' || n || libFilter === key) out.push(item(key, f.name, n))
+    }
+    out.push(el('h3', { text: 'Collections' }))
+    for (const name of names) {
+      const c = item('c:' + name, name, books.filter(b => collectionsOf(b).includes(name)).length)
+      c.title = 'Right-click to rename or delete'
+      c.oncontextmenu = e => { e.preventDefault(); openChipMenu(name, c, e) }
+      out.push(c)
+    }
+    const add = el('button', { class: 'nav nav-new', type: 'button' }, icon('i-plus'), el('span', { text: 'New collection' }))
+    add.onclick = () => startNewCollection(add)
+    out.push(add)
+    out.push(el('h3', { text: 'You' }))
+    out.push(item('stats', 'Reading stats', null, 'i-stats'))
   }
   nav.replaceChildren(...out)
+}
+// "New collection": the rail item becomes a text field; the collection shows (empty) until a
+// book is added to it from the book's menu
+function startNewCollection(btn) {
+  const input = el('input', { class: 'nav-edit', placeholder: 'Collection name', maxlength: '60', 'aria-label': 'New collection name' })
+  btn.replaceWith(input)
+  input.focus()
+  let done = false
+  const finish = save => {
+    if (done) return
+    done = true
+    const name = input.value.replace(/\s+/g, ' ').trim().slice(0, 60)
+    if (save && name) {
+      const existing = allCollections().find(x => x.toLowerCase() === name.toLowerCase())
+      if (!existing) newCollections.add(name)
+      setLibFilter('c:' + (existing ?? name))
+    } else renderFilters()
+  }
+  input.addEventListener('keydown', k => {
+    if (k.key === 'Enter') { k.preventDefault(); finish(true) }
+    else if (k.key === 'Escape') { k.stopPropagation(); finish(false) }
+  })
+  input.addEventListener('blur', () => finish(true))
 }
 
 // add a book to collections / remove it: a checklist plus a "new collection" field
@@ -1559,7 +1701,7 @@ function renderCollectionList() {
   const b = collBook && libCache[collBook.id]
   if (!b) return
   const mine = collectionsOf(b)
-  const names = allCollections()
+  const names = [...new Set([...allCollections(), ...newCollections])].sort((x, y) => x.localeCompare(y, undefined, { sensitivity: 'base' }))
   $('#cp-list').replaceChildren(...(names.length ? names.map(name => {
     const box = el('input', { type: 'checkbox' })
     box.checked = mine.includes(name)
@@ -1572,6 +1714,7 @@ function renderCollectionList() {
 }
 async function setBookCollections(b, list) {
   const collections = [...new Set(list)]
+  for (const c of collections) newCollections.delete(c) // it has a book now
   // in libCache at once, so a change made before this save is done builds on this one
   if (libCache[b.id]) libCache[b.id] = { ...libCache[b.id], collections }
   try {
@@ -1613,6 +1756,7 @@ function openChipMenu(name, chipEl, e) {
 async function renameCollection(from, to) {
   to = to.replace(/\s+/g, ' ').trim().slice(0, 60)
   if (!to || to === from) return renderLibrary()
+  if (newCollections.delete(from)) newCollections.add(to)
   const books = Object.values(libCache).filter(b => collectionsOf(b).includes(from))
   for (const b of books) {
     const entry = await api.library.upsert(b.path, { collections: [...new Set(collectionsOf(b).map(x => x === from ? to : x))] })
@@ -1623,6 +1767,8 @@ async function renameCollection(from, to) {
 }
 async function deleteCollection(name) {
   const books = Object.values(libCache).filter(b => collectionsOf(b).includes(name))
+  newCollections.delete(name)
+  if (!books.length) return setLibFilter(libFilter === 'c:' + name ? 'all' : libFilter)
   if (!confirm(`Delete the collection “${name}”?\n\nThe ${plural(books.length, 'book')} in it stay in your library.`)) return
   for (const b of books) {
     const entry = await api.library.upsert(b.path, { collections: collectionsOf(b).filter(x => x !== name) })
@@ -1638,7 +1784,7 @@ $('#chip-menu').addEventListener('click', e => {
   const { name, chipEl } = chipTarget
   if (act === 'delete') return deleteCollection(name)
   // rename in place: the chip becomes a text field
-  const input = el('input', { class: 'chip-edit', value: name, maxlength: '60', 'aria-label': 'Collection name' })
+  const input = el('input', { class: 'nav-edit', value: name, maxlength: '60', 'aria-label': 'Collection name' })
   chipEl.replaceWith(input)
   input.focus(); input.select()
   let done = false
@@ -1768,27 +1914,6 @@ const GOAL_DEF = {
 const finishedThisYear = (year = new Date().getFullYear()) =>
   Object.values(libCache).filter(b => b.finishedAt && new Date(b.finishedAt).getFullYear() === year).length
 
-function goalRing(fraction, center, label, unit = '', size = '') {
-  const NS = 'http://www.w3.org/2000/svg', R = 30, C = 2 * Math.PI * R
-  const f = Math.max(0, Math.min(1, fraction))
-  const svg = document.createElementNS(NS, 'svg')
-  svg.setAttribute('viewBox', '0 0 76 76')
-  svg.setAttribute('class', 'goal-ring' + (fraction >= 1 ? ' done' : ''))
-  svg.setAttribute('role', 'img')
-  svg.setAttribute('aria-label', label)
-  const circle = cls => {
-    const c = document.createElementNS(NS, 'circle')
-    for (const [k, v] of Object.entries({ cx: 38, cy: 38, r: R, class: cls })) c.setAttribute(k, v)
-    return c
-  }
-  const track = circle('gr-track'), bar = circle('gr-bar')
-  bar.setAttribute('stroke-dasharray', `${C * f} ${C}`)
-  if (f === 0) bar.setAttribute('visibility', 'hidden')
-  svg.append(track, bar)
-  return el('div', { class: 'goal-ring-wrap' + (size ? ' ' + size : '') }, svg,
-    el('div', { class: 'gr-center', 'aria-hidden': 'true' }, el('b', { text: center }), unit ? el('small', { text: unit }) : null))
-}
-
 // progress toward one goal, or null when it isn't set
 function goalStatus(which) {
   const goal = goals[GOAL_DEF[which].key]
@@ -1819,64 +1944,82 @@ function goalStatus(which) {
   }
 }
 
+// The stats page's two goals: today's minutes and this year's books
 function renderGoals() {
-  const box = $('#st-goals')
   const year = new Date().getFullYear()
-  const cards = []
   for (const which of ['daily', 'year']) {
-    const def = GOAL_DEF[which], st = goalStatus(which)
-    const card = el('div', { class: 'goal-card' })
-    if (goalEditing === which) { card.append(goalEditor(which)); cards.push(card); continue }
-    if (!st) {
-      card.classList.add('empty')
-      card.append(goalRing(0, '—', `No ${def.title.toLowerCase()} set`),
-        el('div', { class: 'goal-text' },
-          el('div', { class: 'goal-title', text: def.title }),
-          el('div', { class: 'goal-sub', text: which === 'daily' ? 'Read a little every day' : `Books to finish in ${year}` }),
-          goalButton(which, which === 'daily' ? 'Set a daily goal' : 'Set a yearly goal')))
-      cards.push(card); continue
+    const box = $(which === 'daily' ? '#st-today' : '#st-year')
+    const def = GOAL_DEF[which], goal = goals[def.key]
+    const heading = el('h2', { text: which === 'daily' ? 'Today' : 'This year' })
+    if (goalEditing === which) { box.replaceChildren(heading, goalEditor(which)); continue }
+    const out = [heading]
+    if (which === 'daily') {
+      const ms = statsCache.days[dayKey()]?.ms ?? 0
+      const min = Math.floor(ms / 60000)
+      out.push(el('div', { class: 'big' }, `${min} min`, goal ? el('small', { text: `of ${goal}` }) : null))
+      if (goal) {
+        out.push(el('div', { class: 'meter' }, el('i', { style: `width:${Math.min(100, min / goal * 100).toFixed(1)}%` })))
+        const now = new Date()
+        let met = 0
+        for (let k = 0; k < 7; k++) { const d = new Date(now); d.setDate(now.getDate() - k); if ((statsCache.days[dayKey(d)]?.ms ?? 0) >= goal * 60000) met++ }
+        out.push(el('p', { text: `${min >= goal ? 'Goal reached today.' : `${plural(goal - min, 'minute')} to go.`} You met your daily goal on ${met} of the last 7 days.` }))
+      } else out.push(el('p', { style: 'margin-top:12px', text: 'Set a daily goal to see how close you are each day.' }))
+      out.push(goalButton(which, goal ? 'Change daily goal' : 'Set a daily goal'))
+    } else {
+      const finished = Object.values(libCache).filter(b => b.finishedAt && new Date(b.finishedAt).getFullYear() === year)
+        .sort((a, b) => a.finishedAt - b.finishedAt)
+      const n = finished.length
+      out.push(el('div', { class: 'big' }, plural(n, 'book'), el('small', { text: goal ? `of ${goal}` : `finished in ${year}` })))
+      // the year's goal as the books themselves: one cover per finished book, an empty slot for each to go
+      const MAX = 12
+      const shown = finished.slice(-MAX)
+      const slots = shown.map(b => { const c = coverEl(b); c.title = `${b.title}, finished ${shortDate(b.finishedAt)}`; return c })
+      const empty = goal ? Math.max(0, Math.min(goal - n, MAX - shown.length)) : 0
+      for (let k = 0; k < empty; k++) slots.push(el('i', { title: plural(goal - n, 'book') + ' to go' }))
+      const more = Math.max(0, n - shown.length) + (goal ? Math.max(0, goal - n - empty) : 0)
+      if (slots.length) out.push(el('div', { class: 'slots' }, ...slots, more ? el('span', { class: 'more-n', text: `+${more}` }) : null))
+      const st = goalStatus('year')
+      out.push(el('p', { text: !goal ? (n ? 'Set a yearly goal to keep count against it.' : 'Books you finish this year show up here.')
+        : n >= goal ? 'Goal reached. Well done!' : `${st.subShort}. ${plural(goal - n, 'more book')} by December 31.`.replace('more books', 'more') }))
+      out.push(goalButton(which, goal ? 'Change yearly goal' : 'Set a yearly goal'))
     }
-    card.append(goalRing(st.frac, st.center, st.line, st.unit),
-      el('div', { class: 'goal-text' },
-        el('div', { class: 'goal-title', text: def.title }),
-        el('div', { class: 'goal-line', text: st.line }),
-        el('div', { class: 'goal-sub', text: st.sub }),
-        goalButton(which, 'Change goal', true)))
-    cards.push(card)
+    box.replaceChildren(...out)
   }
-  box.replaceChildren(...cards)
   renderGoalStrip()
 }
 
-// the goals beside "Continue reading" in the library; a click opens the stats pop-up
+// the goals at the foot of the rail; a click opens the stats page
 function renderGoalStrip() {
   const strip = $('#goal-strip')
   if (!strip) return
-  const items = ['daily', 'year'].map(which => {
-    const st = goalStatus(which)
-    if (!st) return null
-    const item = el('button', { type: 'button', class: 'gs-item', title: `${st.line} · ${st.sub}` },
-      goalRing(st.frac, st.center, st.line, '', 'mini'),
-      el('div', { class: 'gs-text' },
-        el('div', { class: 'gs-title', text: GOAL_DEF[which].title }),
-        el('div', { class: 'gs-line', text: st.short }),
-        el('div', { class: 'gs-sub' + (st.frac >= 1 ? ' done' : ''), text: st.subShort })))
-    item.onclick = openStats
-    return item
-  }).filter(Boolean)
-  if (!items.length) {
-    const set = el('button', { type: 'button', class: 'gs-item gs-empty' },
-      el('div', { class: 'gs-text' }, el('div', { class: 'gs-line', text: 'Set a reading goal' }),
-        el('div', { class: 'gs-sub', text: 'Minutes a day or books a year' })))
-    set.onclick = openStats
-    items.push(set)
+  const out = []
+  const daily = goals.dailyMinutes, year = goals.yearBooks
+  const go = () => setLibPage('stats')
+  if (daily) {
+    const min = Math.floor((statsCache.days[dayKey()]?.ms ?? 0) / 60000)
+    const row = el('button', { type: 'button', class: 'goal', title: 'Reading stats' }, el('span', { text: 'Today' }), el('b', { text: `${min} of ${daily} min` }))
+    row.onclick = go
+    out.push(row, el('div', { class: 'meter' }, el('i', { style: `width:${Math.min(100, min / daily * 100).toFixed(1)}%` })))
   }
-  strip.replaceChildren(...items)
+  if (year) {
+    const n = finishedThisYear()
+    const row = el('button', { type: 'button', class: 'goal', title: 'Reading stats' }, el('span', { text: String(new Date().getFullYear()) }), el('b', { text: `${n} of ${year} books` }))
+    row.onclick = go
+    out.push(row, year <= 12
+      ? el('div', { class: 'pips' }, ...[...Array(year)].map((_, k) => el('i', { class: k < n ? '' : 'no' })))
+      : el('div', { class: 'meter' }, el('i', { style: `width:${Math.min(100, n / year * 100).toFixed(1)}%` })))
+  }
+  if (!out.length) {
+    const set = el('button', { type: 'button', class: 'link goal-set-link', text: 'Set a reading goal' })
+    set.onclick = go
+    out.push(set)
+  }
+  strip.replaceChildren(...out)
   strip.hidden = !Object.keys(libCache).length
 }
 
-function goalButton(which, text, quiet) {
-  const b = el('button', { type: 'button', class: quiet ? 'goal-link' : 'btn ghost small goal-set', text })
+function goalButton(which, text) {
+  const b = el('button', { type: 'button', class: 'link', text })
   b.onclick = () => { goalEditing = which; renderGoals(); $('#goal-input')?.focus(); $('#goal-input')?.select() }
   return b
 }
@@ -1908,7 +2051,7 @@ function goalEditor(which) {
     el('div', { class: 'goal-input-row' }, input, el('span', { class: 'goal-unit', text: which === 'year' ? `books in ${new Date().getFullYear()}` : def.unit })),
     el('div', { class: 'goal-presets' }, ...presets),
     el('div', { class: 'goal-actions' },
-      cur ? btn('Remove goal', 'goal-link danger', () => save(null)) : el('span'),
+      cur ? btn('Remove goal', 'link danger', () => save(null)) : el('span'),
       el('span', { class: 'goal-spacer' }),
       btn('Cancel', 'btn ghost small', cancel),
       btn('Save', 'btn primary small', () => save(input.value))))
@@ -1930,62 +2073,70 @@ function checkDailyGoal() {
 }
 
 function openStats() {
-  goalEditing = null
-  renderGoals()
-  renderStats()
-  $('#stats-dialog').showModal()
-  $('#stats-dialog').focus() // not the close button, so no focus ring on open
+  if (document.body.dataset.view !== 'library') return
+  setLibPage('stats')
 }
-$('#lib-stats').onclick = openStats
-$('#stats-close').onclick = () => $('#stats-dialog').close()
-$('#stats-dialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close() }) // click outside
-$('#stats-dialog').addEventListener('keydown', e => e.stopPropagation())
 
+// minutes read on each of the last 14 days: darker on days that met the goal, today in red
 function renderStats() {
   const today = new Date()
-  const days = [...Array(14)].map((_, i) => {
-    const d = new Date(today); d.setDate(today.getDate() - 13 + i)
-    const s = statsCache.days[dayKey(d)] ?? { ms: 0, pages: 0 }
-    return { date: d, ms: s.ms ?? 0, pages: s.pages ?? 0 }
+  const days = [...Array(14)].map((_, k) => {
+    const d = new Date(today); d.setDate(today.getDate() - 13 + k)
+    const st = statsCache.days[dayKey(d)] ?? { ms: 0, pages: 0 }
+    return { date: d, ms: st.ms ?? 0, pages: st.pages ?? 0 }
   })
-  const week = days.slice(-7).reduce((t, d) => t + d.ms, 0)
-  const year = today.getFullYear()
-  const finished = finishedThisYear(year)
-  const streak = readingStreak()
-  const tile = (label, value, sub) => el('div', { class: 'st-tile' },
-    el('div', { class: 'st-label', text: label }), el('div', { class: 'st-value', text: value }), sub ? el('div', { class: 'st-sub', text: sub }) : null)
-  $('#st-tiles').replaceChildren(
-    tile('Today', fmtDuration(days.at(-1).ms), days.at(-1).pages ? plural(days.at(-1).pages, 'page') : null),
-    tile('Last 7 days', fmtDuration(week)),
-    tile('Reading streak', plural(streak, 'day')),
-    tile(`Finished in ${year}`, plural(finished, 'book')))
-
-  // one column per day; the tallest day (or the daily goal, if higher) sets the scale
-  const goalMs = (goals.dailyMinutes ?? 0) * 60000
-  const peak = Math.max(...days.map(d => d.ms), goalMs)
-  const fmtDay = d => d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' })
-  const most = Math.max(...days.map(d => d.ms))
-  $('#st-peak').textContent = most >= 60000 ? `Most: ${fmtDuration(most)}` : ''
-  $('#st-first').textContent = days[0].date.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
-  const tip = $('#st-tip')
-  $('#st-bars').setAttribute('aria-label', `Reading time per day for the last 14 days. Today ${fmtDuration(days.at(-1).ms)}, last 7 days ${fmtDuration(week)}.`)
-  $('#st-bars').replaceChildren(...days.map(d => {
-    const h = peak ? Math.max(4, Math.round(d.ms / peak * 100)) : 0
-    const col = el('div', { class: 'st-day' + (d.ms < 60000 ? ' zero' : ''), tabindex: '0' }, el('i', { style: `height:${d.ms < 60000 ? 2 : h}%` }))
-    const show = () => {
-      tip.replaceChildren(el('b', { text: fmtDay(d.date) }), el('span', { text: [fmtDuration(d.ms), d.pages ? plural(d.pages, 'page') : null].filter(Boolean).join(' · ') }))
-      tip.hidden = false
-      const c = col.getBoundingClientRect(), p = $('.st-chart').getBoundingClientRect()
-      const bar = col.firstChild.getBoundingClientRect()
-      tip.style.left = Math.max(60, Math.min(c.left - p.left + c.width / 2, p.width - 60)) + 'px'
-      tip.style.top = (Math.min(bar.top, c.bottom - 2) - p.top) + 'px'
+  const goal = goals.dailyMinutes ?? 0
+  const mins = days.map(d => Math.floor(d.ms / 60000))
+  const top = Math.max(...mins, goal, 10)
+  const step = top <= 30 ? 10 : top <= 60 ? 20 : top <= 150 ? 30 : top <= 300 ? 60 : 120
+  const max = Math.ceil(top * 1.08 / step) * step
+  const W = 708, H = 392, L = 34, R = 6, T = 22, B = 40, pw = W - L - R, ph = H - T - B, band = pw / days.length, bw = Math.min(24, band * .6)
+  const y = v => T + ph - v / max * ph, y0 = T + ph
+  const NS = 'http://www.w3.org/2000/svg'
+  const svg = (tag, attrs, text) => {
+    const e = document.createElementNS(NS, tag)
+    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v)
+    if (text != null) e.textContent = text
+    return e
+  }
+  const chart = svg('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `Minutes read on each of the last 14 days. Today ${mins.at(-1)} minutes.` })
+  for (let v = step; v <= max; v += step) {
+    chart.append(svg('line', { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: 'var(--line)' }))
+    if (v !== goal) chart.append(svg('text', { x: L - 8, y: y(v) + 4, 'text-anchor': 'end' }, String(v)))
+  }
+  chart.append(svg('line', { x1: L, x2: W - R, y1: y0, y2: y0, stroke: 'var(--faint)' }))
+  const peak = Math.max(...mins)
+  const fmtDay = d => d.toLocaleDateString('en', { weekday: 'short', day: 'numeric', month: 'short' })
+  days.forEach((d, k) => {
+    const v = mins[k], x = L + k * band + (band - bw) / 2, isToday = k === days.length - 1
+    const fill = isToday ? 'var(--ribbon)' : goal && v >= goal ? 'var(--text)' : goal ? 'var(--faint)' : 'var(--muted)'
+    if (v > 0) {
+      const t = Math.min(y(v), y0 - 2), r = Math.min(4, (y0 - t) / 2)
+      const bar = svg('path', { class: 'bar', d: `M${x},${y0}V${t + r}Q${x},${t} ${x + r},${t}H${x + bw - r}Q${x + bw},${t} ${x + bw},${t + r}V${y0}Z`, fill })
+      if (goal && v < goal && !isToday) bar.setAttribute('opacity', '.5')
+      bar.append(svg('title', {}, `${fmtDay(d.date)}: ${fmtDuration(d.ms)}${d.pages ? `, ${plural(d.pages, 'page')}` : ''}`))
+      chart.append(bar)
     }
-    col.onmouseenter = col.onfocus = show
-    col.onmouseleave = col.onblur = () => { tip.hidden = true }
-    return col
-  }))
-  if (goalMs) $('#st-bars').append(el('div', { class: 'st-goal-line', style: `bottom:${goalMs / peak * 100}%`, 'aria-hidden': 'true' },
-    el('span', { text: `Goal ${goals.dailyMinutes} min` })))
+    if ((v === peak && v > 0) || isToday) chart.append(svg('text', { class: 'v', x: x + bw / 2, y: Math.min(y(v), y0) - 7, 'text-anchor': 'middle' }, String(v)))
+    chart.append(svg('text', { x: x + bw / 2, y: y0 + 17, 'text-anchor': 'middle' }, d.date.toLocaleDateString('en', { weekday: 'narrow' })))
+    if (k === 0) chart.append(svg('text', { x: x + bw / 2, y: y0 + 33, 'text-anchor': 'middle' }, d.date.toLocaleDateString('en', { month: 'short', day: 'numeric' })))
+    if (isToday) chart.append(svg('text', { class: 'v', x: x + bw / 2, y: y0 + 33, 'text-anchor': 'middle' }, 'Today'))
+  })
+  if (goal) {
+    chart.append(svg('line', { x1: L, x2: W - R, y1: y(goal), y2: y(goal), stroke: 'var(--text)', 'stroke-dasharray': '3 4' }))
+    chart.append(svg('text', { class: 'v', x: L - 8, y: y(goal) + 4, 'text-anchor': 'end' }, String(goal)))
+  }
+  $('#st-chart').replaceChildren(chart)
+  const key = (cls, style, text) => el('span', {}, el('i', { class: cls, style }), text)
+  $('#st-key').replaceChildren(...(goal ? [
+    key('', 'background:var(--text)', 'Goal met'), key('', 'background:var(--faint);opacity:.5', 'Below goal'),
+    key('', 'background:var(--ribbon)', 'Today'), key('line', '', 'Daily goal'),
+  ] : [key('', 'background:var(--muted)', 'Minutes read'), key('', 'background:var(--ribbon)', 'Today')]))
+  const week = days.slice(-7).reduce((t, d) => t + d.ms, 0)
+  const streak = readingStreak()
+  const fig = (value, label) => el('div', {}, el('b', { text: value }), el('span', { text: label }))
+  $('#st-figs').replaceChildren(fig(fmtDuration(week), 'in the last 7 days'), fig(plural(streak, 'day'), 'current streak'),
+    fig(plural(days.at(-1).pages, 'page'), 'read today'))
   $('#st-table tbody').replaceChildren(...days.map(d => el('tr', {},
     el('td', { text: fmtDay(d.date) }), el('td', { text: fmtDuration(d.ms) }), el('td', { text: String(d.pages) }))))
 }
@@ -2036,7 +2187,7 @@ async function backupBusy(text, job) {
   } finally { dlg.classList.remove('busy') }
 }
 
-$('#lib-backup').onclick = openBackupDialog
+$('#lib-backup').onclick = () => { hideThemePop(); openBackupDialog() }
 // empty library: "Restore a backup" goes straight to choosing the file
 $('[data-action="restore"]').onclick = async () => { await openBackupDialog(); $('#bk-restore').click() }
 // While a backup or restore runs the dialog stays open, so its result or error is seen
@@ -2112,11 +2263,17 @@ const ago = t => {
 }
 function renderSyncButton() {
   const b = $('#lib-sync')
-  b.classList.toggle('syncing', !!(syncStatus.connected && syncStatus.syncing))
-  b.classList.toggle('error', !!(syncStatus.connected && syncStatus.error) || syncStatus.errorKind === 'auth')
-  b.title = !syncStatus.connected ? 'Sync between devices'
-    : syncStatus.error ? `Sync: ${syncStatus.error}` : syncStatus.lastSync ? `Synced ${ago(syncStatus.lastSync)}` : 'Sync'
+  const s = syncStatus, error = !!(s.connected && s.error) || s.errorKind === 'auth'
+  b.classList.toggle('syncing', !!(s.connected && s.syncing))
+  b.classList.toggle('error', error)
+  const text = !s.connected ? (s.errorKind === 'auth' ? 'Sync needs you to sign in again' : 'Sync is off')
+    : s.syncing ? 'Syncing…' : error ? 'Sync failed' : s.lastSync ? `Synced ${ago(s.lastSync)}` : 'Not synced yet'
+  $('#lib-sync-text').textContent = text
+  b.querySelector('use').setAttribute('href', s.connected && !error ? '#i-cloud' : '#i-cloud-off')
+  b.title = !s.connected ? 'Sync between devices' : s.error ? `Sync: ${s.error}` : text
 }
+// "Synced 2 min ago" stays true as time passes
+setInterval(() => { if (syncStatus.connected && document.body.dataset.view === 'library') renderSyncButton() }, 30000)
 function renderSyncDialog() {
   const s = syncStatus
   $('#sy-off').hidden = !!s.connected
@@ -2178,6 +2335,7 @@ async function openSyncDialog() {
   $('#sync-dialog').focus()
 }
 $('#lib-sync').onclick = openSyncDialog
+$('#lib-sync-menu').onclick = () => { hideThemePop(); openSyncDialog() }
 $('#sy-close').onclick = () => $('#sync-dialog').close()
 $('#sync-dialog').addEventListener('click', e => { if (e.target === e.currentTarget) e.currentTarget.close() })
 $('#sync-dialog').addEventListener('keydown', e => e.stopPropagation())
@@ -2285,10 +2443,11 @@ async function onSyncEvent(ev) {
   } else if (ev.type === 'stats') {
     statsCache = await api.stats.get().catch(() => statsCache)
     renderGoalStrip()
-    if ($('#stats-dialog').open) { renderGoals(); renderStats() }
+    if (libPage === 'stats') { renderGoals(); renderStats() }
   } else if (ev.type === 'goals') {
     goals = await api.goals.get().catch(() => goals)
     renderGoalStrip()
+    if (libPage === 'stats') { renderGoals(); renderStats() }
   } else if (ev.type === 'confirm-removal') {
     const names = ev.books.slice(0, 5).map(t => `“${t}”`).join(', ') + (ev.books.length > 5 ? ` and ${ev.books.length - 5} more` : '')
     const who = ev.devices?.length ? ev.devices.join(' and ') : 'Another device'
@@ -2311,7 +2470,7 @@ if (api.sync) {
     if (!document.hidden) poke()
     else if (syncOn()) flushAll().then(() => api.sync.now()).catch(() => {}) // send this device's last page
   })
-} else $('#lib-sync').hidden = true
+} else { $('#lib-sync').hidden = true; $('#lib-sync-menu').hidden = true }
 
 async function importPaths(paths) {
   const ids = await Promise.all(paths.map(p => api.bookId(p).catch(() => null)))
@@ -2366,6 +2525,7 @@ let annotations = []
 let bookmarks = []
 
 function showView(name) {
+  if (name === 'reader' && sheetDocked()) closeInfoSheet()
   document.body.dataset.view = name
   syncKeepAwake()
   if (name === 'library') document.title = 'Simply Reader'
@@ -2448,6 +2608,7 @@ async function openBookNow(path) {
     $('#chapter-title').textContent = info.author
     $('#drawer-title').textContent = info.title
     $('#drawer-author').textContent = info.author
+    scopeAll = false
     if (entry.cover) $('#drawer-cover').src = entry.cover; else $('#drawer-cover').removeAttribute('src')
     renderTOC(book.toc)
     renderBookmarks()
@@ -2456,7 +2617,9 @@ async function openBookNow(path) {
     applySettings()
     showView('reader')
     syncBookLayout() // the stage has its size only now that the reader is shown
+    wakeBars()
     await view.init({ lastLocation: entry.cfi || null })
+    renderTrackTicks()
     posReady = true
     api.sync?.reading(path).catch(() => {})
     rememberOpenBook(path)
@@ -2487,7 +2650,7 @@ $('#history-back').onclick = () => {
 }
 
 async function closeBookNow() {
-  hidePopovers(); closePanels(); closeImageViewer()
+  hidePopovers(); closePanels(); closeImageViewer(); openSettings(false)
   await flushBookPrefs()
   if (bookPrefs && Object.keys(bookPrefs).length) { bookPrefs = {}; mergeSettings() }
   if (!view) return
@@ -2507,6 +2670,7 @@ async function closeBookNow() {
   // after the awaits: a relocate during them would otherwise carry this book's page into the next
   readFraction = null; readPage = null; readLayout = null; scrolledUnits = 0; jumping = 0; jumpGen++
   syncBookLayout()
+  $('#track-ticks').replaceChildren()
   pagerJob++; pager = null; pagerCache = new Map(); clearTimeout(pagerTimer)
   fxlLayers = []
   document.body.classList.remove('fxl', 'is-pdf')
@@ -2591,8 +2755,9 @@ function onRelocate(e) {
   const d = e.detail
   lastLoc = d
   const { fraction = 0, tocItem, time } = d
-  if (!sliderDragging) $('#progress').value = fraction
+  if (!sliderDragging) { $('#progress').value = fraction; fillProgress() }
   $('#chapter-title').textContent = tocItem?.label?.trim() || current?.author || ''
+  $('#drawer-author').textContent = [current?.author, `${pct.format(fraction)} read`].filter(Boolean).join(', ')
   updateRunningHeads()
   syncPageEdges(fraction)
   updatePageNumbers()
@@ -2607,7 +2772,20 @@ function onRelocate(e) {
   setCurrentTOC(tocItem?.href)
   updateBookmarkButton()
   if ($('#sel-pop').dataset.mode !== 'new') hideSelPop()
-  if (current) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), ...(userMove ? { posAt: true } : {}) })
+  if (current) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), excerpt: excerptAt(d), ...(userMove ? { posAt: true } : {}) })
+}
+
+// the first words of the page you're on, shown in the library ("You stopped in…"); kept with
+// the position it belongs to, so a page synced from another device doesn't show old words
+function excerptAt(d) {
+  if (view?.isFixedLayout) return null
+  try {
+    const text = d.range?.toString().replace(/\s+/g, ' ').trim()
+    if (!text) return null
+    let cut = text.length > 150 ? text.slice(0, 150).replace(/\s+\S*$/, '') + '…' : text
+    if (/^\p{Ll}/u.test(cut)) cut = '…' + cut // the page starts mid-sentence
+    return { cfi: d.cfi, text: cut }
+  } catch { return null }
 }
 
 // ----- page numbers
@@ -2623,7 +2801,7 @@ const wait = ms => new Promise(r => setTimeout(r, ms))
 function layoutKey() {
   const r = $('#view-host').getBoundingClientRect()
   return JSON.stringify(['cols', Math.round(r.width), Math.round(r.height), S.fontFamily, S.fontSize,
-    S.lineHeight, S.gap, S.maxWidth, S.columns, S.justify, S.hyphenate, ...bookLayoutOn ? ['book', BOOK_MARGIN] : []])
+    S.lineHeight, S.gap, S.maxWidth, S.columns, S.justify, S.hyphenate, bookLayoutOn ? 'book' : 'flat', marginFor(S.flow)])
 }
 
 // Pages a section really fills. A chapter that ends in the left column of a two-page
@@ -2759,6 +2937,8 @@ async function runPagination() {
 }
 
 function updatePageNumbers() {
+  syncTocPages()
+  queueMicrotask(syncTocHere) // once the page label below is up to date
   const r = view?.renderer
   const feet = r?.feet ?? []
   const loc = lastLoc
@@ -2813,6 +2993,8 @@ new ResizeObserver(() => { if (view) { requestAnimationFrame(syncBookLayout); sc
 // which is the theme's --bg, so there is no seam). When the spread would collapse to one
 // column the full-stage layout is kept instead of squeezing the book.
 const BOOK_MARGIN = '44px' // the paginator's header and footer rows: running heads, page numbers
+// pages (not scroll) get the book's furniture: running heads above, page numbers below
+const marginFor = flow => flow === 'paginated' ? BOOK_MARGIN : '28px'
 const DESK_SIDE = 64, DESK_TOP = 6, DESK_BOTTOM = 14 // desk around the paper; the side leaves room for the arrows
 const DESK_SIDE_TOUCH = 28 // Android's page arrows are narrower (see styles.css)
 const DESK_SIDE_PHONE = 12 // phones have no arrows: just room for the page edges stacked beside the paper
@@ -2849,14 +3031,33 @@ function syncBookLayout() {
   if (on === bookLayoutOn) return updateRunningHeads()
   bookLayoutOn = on
   $('#reader').classList.toggle('book-layout', on) // not 'book': the bookshelf styles .book
-  view?.renderer?.setAttribute('margin', on ? BOOK_MARGIN : '28px')
+  view?.renderer?.setAttribute('margin', marginFor(S.flow))
   updateRunningHeads()
+}
+// A bookmarked page gets a ribbon at the spine: the middle of a two-page spread, or near the
+// outer edge of a single page.
+function syncRibbon() {
+  const rib = $('#ribbon')
+  const on = !!view && bookmarkIndexHere() >= 0
+  if (rib.hidden !== !on) rib.hidden = !on
+  if (!on) return
+  const stage = $('#stage'), w = stage.clientWidth
+  const heads = view.renderer?.heads?.length ?? 0
+  let x
+  if (bookLayoutOn) {
+    const px = parseFloat(stage.style.getPropertyValue('--paper-x')) || 0, pw = parseFloat(stage.style.getPropertyValue('--paper-w')) || w
+    x = $('#reader').classList.contains('book-single') ? px + pw - 48 : px + pw / 2
+  } else if (heads >= 2 || view.isFixedLayout) x = w / 2
+  else x = Math.min(w - 40, w / 2 + Math.min(+S.maxWidth, w) / 2 - 24)
+  rib.style.setProperty('--ribbon-x', Math.round(x) + 'px')
 }
 // book title over the left page and the chapter over the right one; the paginator hides its
 // header on a chapter's opening spread, like a printed book
 function updateRunningHeads() {
   const heads = view?.renderer?.heads ?? []
-  const on = bookLayoutOn && heads.length > 0
+  const on = heads.length > 0 && S.flow === 'paginated' && !view?.isFixedLayout
+  $('#reader').classList.toggle('heads', on)
+  syncRibbon()
   const chapter = lastLoc?.tocItem?.label?.trim() || current?.author || ''
   // a single page (Android, upright) carries the chapter
   if (heads.length === 1) return void (heads[0].textContent = on ? chapter : '')
@@ -3088,6 +3289,7 @@ function onDocLoad({ detail: { doc, index } }) {
   if (view?.isFixedLayout) { attachFxlLayer(doc, index); hookFxlSwipe(doc, doc) }
   else hookBookImages(doc)
   doc.addEventListener('keydown', handleKey)
+  doc.addEventListener('mousemove', wakeBars)
   doc.addEventListener('wheel', handleWheel, { passive: false })
   doc.addEventListener('click', e => handleDocClick(e, doc))
   doc.addEventListener('pointerup', () => checkSelection(doc, index))
@@ -3161,16 +3363,47 @@ function handleWheel(e) {
   turnNext(delta > 0)
 }
 
-// ----- progress footer: hidden until hovered, or always shown (toggle in the top bar)
+// ----- progress footer: hidden until hovered, or always shown (a switch in the settings panel)
 function syncFooterButton() {
-  const auto = !!S.footerAuto
-  $('#reader').classList.toggle('footer-auto', auto)
-  const b = $('#btn-footer')
-  b.classList.toggle('on', !auto)
-  b.setAttribute('aria-pressed', String(!auto))
-  b.title = auto ? 'Show the progress bar all the time' : 'Hide the progress bar (it appears when you point at the bottom)'
+  $('#reader').classList.toggle('footer-auto', !!S.footerAuto)
 }
-$('#btn-footer').onclick = () => setSetting('footerAuto', !S.footerAuto)
+
+// ----- the toolbar fades out while you read and comes back when the mouse moves (desktop)
+const IDLE_BARS = 2500
+let idleTimer = null
+function wakeBars() {
+  if (api.platform === 'android') return
+  $('#reader').classList.remove('idle')
+  clearTimeout(idleTimer)
+  idleTimer = setTimeout(() => {
+    // not while something is open, or the pointer rests on the toolbar
+    if (anyOverlayOpen() || $('#topbar').matches(':hover') || !$('#settings').hidden) return wakeBars()
+    $('#reader').classList.add('idle')
+  }, IDLE_BARS)
+}
+$('#reader').addEventListener('mousemove', wakeBars)
+
+// ----- progress track: a tick where each chapter starts
+function renderTrackTicks() {
+  const host = $('#track-ticks')
+  host.replaceChildren()
+  if (!view || view.isFixedLayout) return
+  const fractions = view.getSectionFractions?.() ?? []
+  const toc = view.book.toc ?? []
+  // the top level of the contents, or the level under a single top entry (a book's title)
+  const items = toc.length === 1 && toc[0].subitems?.length ? toc[0].subitems : toc
+  const at = new Set()
+  for (const item of items) {
+    try {
+      const i = item.href ? view.resolveNavigation(item.href)?.index : null
+      if (i > 0 && fractions[i] != null) at.add(fractions[i])
+    } catch {}
+  }
+  if (at.size < 2) for (const f of fractions.slice(1, -1)) at.add(f)
+  if (at.size > 160) return
+  host.append(...[...at].map(f => el('s', { style: `left:${(f * 100).toFixed(2)}%` })))
+}
+const fillProgress = () => $('#progress').style.setProperty('--p', (+$('#progress').value * 100).toFixed(2) + '%')
 
 // ----- page turn animation
 // The current page is captured as an image and laid over the reader; the book moves
@@ -3502,10 +3735,12 @@ function renderTOC(toc) {
         tw.onclick = () => li.classList.toggle('expanded')
         row.append(tw)
       } else row.append(el('span', { class: 'spacer' }))
-      const a = el('a', { class: 'toc-link', text: item.label?.trim() || '—' })
+      // set like a printed contents page: the title, a dotted leader and the page it starts on
+      const a = el('a', { class: 'toc-link' }, el('span', { class: 'tl', text: item.label?.trim() || '—' }), el('u'), el('span', { class: 'pg' }))
       if (item.href) {
         a.onclick = () => { view?.goTo(item.href); closePanels() }
         tocLinks.set(item.href, a)
+        try { a.dataset.index = view?.resolveNavigation(item.href)?.index ?? '' } catch {}
       }
       row.append(a)
       li.append(row)
@@ -3514,17 +3749,47 @@ function renderTOC(toc) {
     }
     return ul
   }
-  host.append(build(toc, 0))
+  const list = build(toc, 0)
+  if (toc.some(item => item.subitems?.length)) list.classList.add('nested')
+  host.append(list)
+  syncTocPages()
 }
 function setCurrentTOC(href) {
   const a = href ? tocLinks.get(href) : null
-  if (a === currentTocEl) return
-  currentTocEl?.classList.remove('current')
-  currentTocEl = a
-  if (!a) return
-  a.classList.add('current')
-  for (let li = a.closest('li')?.parentElement?.closest('li'); li; li = li.parentElement?.closest('li'))
-    li.classList.add('expanded')
+  if (a !== currentTocEl) {
+    currentTocEl?.classList.remove('current')
+    currentTocEl?.querySelector('small')?.remove()
+    currentTocEl = a
+    if (a) {
+      a.classList.add('current')
+      for (let li = a.closest('li')?.parentElement?.closest('li'); li; li = li.parentElement?.closest('li'))
+        li.classList.add('expanded')
+    }
+  }
+  syncTocHere()
+}
+// chapters before the current one are dimmed (already read); the current one says where you are
+function syncTocHere() {
+  const a = currentTocEl
+  const here = lastLoc?.section?.current ?? lastLoc?.index
+  for (const link of tocLinks.values()) link.classList.toggle('read', link !== a && link.dataset.index !== '' && here != null && +link.dataset.index < here)
+  if (a) {
+    const page = $('#loc-left').textContent.match(/^Page (\d+)/)?.[1]
+    const left = lastLoc?.time?.section != null && !view?.isFixedLayout ? lastLoc.time.section * ENGINE_SPEED / readingSpeed() : 0
+    const text = [page ? `You are on page ${page}` : null, left >= 0.5 ? `${fmtMin(left)} left in this chapter` : null].filter(Boolean).join(', ')
+    let small = a.querySelector('small')
+    if (!text) small?.remove()
+    else { if (!small) a.append(small = el('small')); small.textContent = text }
+  }
+}
+// the page each chapter starts on, once the book's pages are counted
+function syncTocPages() {
+  const ready = pager?.complete && pager.key === layoutKey()
+  for (const link of tocLinks.values()) {
+    const i = link.dataset.index
+    const pg = link.querySelector('.pg')
+    pg.textContent = view?.isFixedLayout && i !== '' ? String(+i + 1) : ready && i !== '' && pager.starts[+i] != null ? String(pager.starts[+i] + 1) : ''
+  }
 }
 
 // ----- bookmarks
@@ -3537,6 +3802,7 @@ function bookmarkIndexHere() {
 }
 function updateBookmarkButton() {
   const on = bookmarkIndexHere() >= 0
+  syncRibbon()
   $('#btn-bookmark').classList.toggle('on', on)
   $('#btn-bookmark').title = on ? 'Remove bookmark (Ctrl+B)' : 'Bookmark this page (Ctrl+B)'
 }
@@ -3561,6 +3827,7 @@ function toggleBookmark() {
 function renderBookmarks() {
   const host = $('#tab-bookmarks')
   host.replaceChildren()
+  $('#n-bookmarks').textContent = bookmarks.length || ''
   if (!bookmarks.length) return host.append(el('div', { class: 'empty-note', text: 'No bookmarks yet.\nPress Ctrl+B or the bookmark button to mark a page.' }))
   for (const b of bookmarks) {
     const del = el('button', { class: 'icon-btn n-del', title: 'Delete bookmark' }, icon('i-close'))
@@ -3613,6 +3880,7 @@ function showSelPop(rect, doc, mode, activeColor, note) {
   top = Math.max(8, Math.min(top, innerHeight - height - 8))
   pop.style.left = left + 'px'
   pop.style.top = top + 'px'
+  pointAt(pop, at, left, top, width, height)
 }
 function hideSelPop() {
   $('#sel-pop').hidden = true
@@ -3768,6 +4036,7 @@ function drawAnnotation(rects, options) {
 function renderHighlights() {
   const host = $('#tab-highlights')
   host.replaceChildren()
+  $('#n-highlights').textContent = annotations.length || ''
   if (!annotations.length) return host.append(el('div', { class: 'empty-note', text: 'No highlights or notes yet.\nSelect text in the book, then pick a color or “Add note”.' }))
   const noted = annotations.filter(a => a.note).length
   const exportBtn = el('button', { class: 'btn ghost small', title: 'Save all highlights and notes as a Markdown file' }, 'Export…')
@@ -3961,7 +4230,8 @@ function closePanels(except) {
   if (!except) $('#scrim').classList.remove('on')
 }
 function hidePopovers() {
-  $('#settings').hidden = true
+  if (!dockSettings.matches) openSettings(false)
+  $('#add-menu').hidden = true
   hideThemePop()
   $('#card-menu').hidden = true
   $('#coll-pop').hidden = true
@@ -3972,8 +4242,9 @@ function hidePopovers() {
   hideGoto()
   if (noteEdit) closeNoteEditor(true)
 }
-const libPopoverOpen = () => ['#card-menu', '#coll-pop', '#chip-menu', '#theme-pop'].some(s => $(s) && !$(s).hidden)
-const anyOverlayOpen = () => !$('#settings').hidden || !$('#sel-pop').hidden || !$('#note-editor').hidden || !!$('.panel.open')
+const libPopoverOpen = () => ['#card-menu', '#coll-pop', '#chip-menu', '#theme-pop', '#add-menu'].some(s => $(s) && !$(s).hidden)
+// the docked settings panel isn't in the way: pages turn with it open
+const anyOverlayOpen = () => (!$('#settings').hidden && !dockSettings.matches) || !$('#sel-pop').hidden || !$('#note-editor').hidden || !!$('.panel.open')
   || !$('#fn-pop').hidden || !$('#lookup-pop').hidden || !$('#goto-pop').hidden
 $('#scrim').onclick = () => closePanels()
 $$('[data-close]').forEach(b => b.onclick = () => closePanels())
@@ -3987,7 +4258,17 @@ $('#btn-library').onclick = backToLibrary
 $('#btn-toc').onclick = () => openPanel('drawer')
 $('#btn-search').onclick = () => openSearch()
 $('#btn-bookmark').onclick = toggleBookmark
-$('#btn-settings').onclick = e => { e.stopPropagation(); const s = $('#settings'); const show = s.hidden; hidePopovers(); s.hidden = !show }
+$('#btn-settings').onclick = e => { e.stopPropagation(); const show = $('#settings').hidden; hidePopovers(); openSettings(show) }
+
+// Text and page settings: docked beside the pages, which reflow (wide windows), or over them
+const dockSettings = matchMedia('(min-width: 761px)')
+function openSettings(show = $('#settings').hidden) {
+  $('#settings').hidden = !show
+  $('#reader').classList.toggle('docked', show && dockSettings.matches)
+  $('#btn-settings').setAttribute('aria-expanded', String(show))
+  if (show) wakeBars()
+}
+dockSettings.addEventListener('change', () => { if (!$('#settings').hidden) openSettings(true) })
 $('#btn-full').onclick = () => toggleFullscreen()
 $('#nav-prev').onclick = () => turnPage('left')
 $('#nav-next').onclick = () => turnPage('right')
@@ -4002,6 +4283,7 @@ async function toggleFullscreen(force) {
 const progress = $('#progress')
 progress.addEventListener('input', () => {
   sliderDragging = true
+  fillProgress()
   $('#loc-right').textContent = pct.format(+progress.value)
 })
 progress.addEventListener('change', async () => {
@@ -4020,9 +4302,10 @@ $('#lib-theme').onclick = e => {
   if (!pop.hidden) return hideThemePop()
   hidePopovers()
   pop.hidden = false
-  const r = $('#lib-theme').getBoundingClientRect(), w = pop.getBoundingClientRect().width
-  pop.style.left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8)) + 'px'
-  pop.style.top = r.bottom + 6 + 'px'
+  // the button sits at the foot of the rail: the menu opens above it when there's no room below
+  const r = $('#lib-theme').getBoundingClientRect(), { width: w, height: h } = pop.getBoundingClientRect()
+  pop.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px'
+  pop.style.top = (r.bottom + 6 + h > innerHeight - 8 ? Math.max(8, r.top - h - 6) : r.bottom + 6) + 'px'
   $('#lib-theme').setAttribute('aria-expanded', 'true')
   // opened from the keyboard (Enter/Space): move focus in so the arrows pick a theme
   if (e.detail === 0) (pop.querySelector('.tp-opt.active') ?? pop.querySelector('.tp-opt'))?.focus()
@@ -4038,7 +4321,8 @@ $('#theme-pop').addEventListener('keydown', e => {
 
 document.addEventListener('pointerdown', e => {
   if (!e.target.closest('#theme-pop, #lib-theme')) hideThemePop()
-  if (!e.target.closest('#settings, #btn-settings')) $('#settings').hidden = true
+  if (!e.target.closest('#settings, #btn-settings') && !dockSettings.matches) openSettings(false)
+  if (!e.target.closest('#add-menu, #lib-open')) $('#add-menu').hidden = true
   if (!e.target.closest('#card-menu')) $('#card-menu').hidden = true
   if (!e.target.closest('#coll-pop, #card-menu')) $('#coll-pop').hidden = true
   if (!e.target.closest('#chip-menu')) $('#chip-menu').hidden = true
@@ -4056,9 +4340,19 @@ function placePopover(pop, rect, doc) {
   const { width, height } = pop.getBoundingClientRect()
   let top = r.bottom + 10
   if (top + height > innerHeight - 8 && r.top - height - 10 >= 8) top = r.top - height - 10
-  const left = (r.left + r.right) / 2 - width / 2
-  pop.style.left = Math.max(8, Math.min(left, innerWidth - width - 8)) + 'px'
-  pop.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px'
+  const left = Math.max(8, Math.min((r.left + r.right) / 2 - width / 2, innerWidth - width - 8))
+  top = Math.max(8, Math.min(top, innerHeight - height - 8))
+  pop.style.left = left + 'px'
+  pop.style.top = top + 'px'
+  pointAt(pop, r, left, top, width, height)
+}
+// a small pointer on the pop-up's edge, aimed at the text it belongs to (none if it covers it)
+function pointAt(pop, r, left, top, width, height) {
+  const below = top >= r.bottom - 1, above = top + height <= r.top + 1
+  pop.classList.toggle('down', below)
+  pop.classList.toggle('up', above && !below)
+  const cx = (r.left + r.right) / 2 - left
+  pop.style.setProperty('--cx', Math.max(16, Math.min(width - 16, cx)) + 'px')
 }
 $$('[data-close-pop]').forEach(b => b.onclick = () => { closeFootnote(); hideLookup() })
 
@@ -4154,9 +4448,9 @@ async function openLookup(text, rect, doc) {
   if (!term) return
   const gen = ++lookupGen
   const pop = $('#lookup-pop'), body = $('#lookup-body')
-  $('#lookup-word').textContent = 'Look up'
   body.replaceChildren(el('div', { class: 'lk-status', text: `Looking up “${term}”…` }))
   $('#lookup-links').replaceChildren()
+  $('#lookup-tabs').hidden = true
   pop.hidden = false
   placePopover(pop, rect, doc)
 
@@ -4186,33 +4480,33 @@ async function openLookup(text, rect, doc) {
     .map(g => ({ ...g, defs: (g.definitions ?? []).map(d => ({ text: htmlText(d.definition), ex: htmlText(d.examples?.[0]) })).filter(d => d.text) }))
     .filter(g => g.defs.length)
     .slice(0, 3)
-  // Wikipedia for names and phrases, or when the dictionary has nothing
-  const showWiki = wiki && (words > 1 || !groups.length || /proper noun/i.test(groups[0].partOfSpeech ?? ''))
-  const out = []
-  if (groups.length) {
-    out.push(el('div', { class: 'lk-word', text: term }))
-    for (const g of groups) {
-      out.push(el('div', { class: 'lk-pos', text: [g.partOfSpeech, g.language !== 'English' ? g.language : null].filter(Boolean).join(' · ') }))
-      out.push(el('ol', { class: 'lk-defs' }, ...g.defs.slice(0, 4).map(d =>
-        el('li', {}, d.text, d.ex && d.ex.length < 200 ? el('span', { class: 'lk-ex', text: d.ex }) : null))))
-    }
-  }
-  if (showWiki) out.push(el('div', { class: 'lk-wiki' }, el('div', {},
+  // two views of one pop-up: the dictionary, and Wikipedia (first for names and phrases)
+  const dictView = groups.length ? el('div', { class: 'lk-dict' }, ...groups.map((g, k) => el('div', { class: 'lk-group' },
+    k === 0 ? el('div', { class: 'lk-head' }, el('h4', { class: 'lk-word', text: term }),
+      el('span', { class: 'lk-pos', text: [g.partOfSpeech?.toLowerCase(), g.language !== 'English' ? g.language : null].filter(Boolean).join(', ') }))
+      : el('span', { class: 'lk-pos', text: [g.partOfSpeech?.toLowerCase(), g.language !== 'English' ? g.language : null].filter(Boolean).join(', ') }),
+    el('ol', { class: 'lk-defs' }, ...g.defs.slice(0, 4).map(d =>
+      el('li', {}, d.text, d.ex && d.ex.length < 200 ? el('span', { class: 'lk-ex', text: d.ex }) : null)))))) : null
+  const wikiView = wiki ? el('div', { class: 'lk-wiki' }, el('div', {},
     el('h4', { text: htmlText(wiki.displaytitle) || wiki.title }),
-    el('p', { text: wiki.extract.length > 700 ? wiki.extract.slice(0, 700).replace(/\s\S*$/, '') + '…' : wiki.extract }))))
-  if (!out.length) out.push(el('div', { class: 'lk-status', text: failed
-    ? 'Couldn’t reach Wiktionary or Wikipedia. Check your internet connection.'
-    : `No definition found for “${term}”.` }))
-  const links = []
-  if (words <= 3) {
-    const section = groups[0]?.language ? '#' + groups[0].language.replace(/ /g, '_') : ''
-    links.push(el('a', { href: `https://en.wiktionary.org/wiki/${encodeURIComponent(groups.length ? term : term.toLowerCase())}${section}`, target: '_blank', text: 'Wiktionary ↗' }))
+    el('p', { text: wiki.extract.length > 700 ? wiki.extract.slice(0, 700).replace(/\s\S*$/, '') + '…' : wiki.extract }))) : null
+  const preferWiki = !!wikiView && (words > 1 || !dictView || /proper noun/i.test(groups[0].partOfSpeech ?? ''))
+  const wiktionary = words <= 3 ? el('a', { target: '_blank', text: 'Open in Wiktionary',
+    href: `https://en.wiktionary.org/wiki/${encodeURIComponent(groups.length ? term : term.toLowerCase())}${groups[0]?.language ? '#' + groups[0].language.replace(/ /g, '_') : ''}` }) : null
+  const wikipedia = el('a', { target: '_blank', text: 'Open in Wikipedia',
+    href: wiki?.content_urls?.desktop?.page ?? `https://${lang}.wikipedia.org/w/index.php?search=${encodeURIComponent(term)}` })
+  const show = tab => {
+    const v = tab === 'wiki' ? wikiView : dictView
+    body.replaceChildren(v ?? el('div', { class: 'lk-status', text: failed
+      ? 'Couldn’t reach Wiktionary or Wikipedia. Check your internet connection.'
+      : tab === 'wiki' ? `Wikipedia has no article on “${term}”.` : `No definition found for “${term}”.` }))
+    body.scrollTop = 0
+    $$('#lookup-tabs button').forEach(b => b.classList.toggle('active', b.dataset.lk === tab))
+    $('#lookup-links').replaceChildren(...[tab === 'wiki' ? wikipedia : wiktionary ?? wikipedia].filter(Boolean))
   }
-  links.push(el('a', { href: wiki?.content_urls?.desktop?.page ?? `https://${lang}.wikipedia.org/w/index.php?search=${encodeURIComponent(term)}`, target: '_blank', text: 'Wikipedia ↗' }))
-  $('#lookup-links').replaceChildren(...links) // outside the scrolling area, always visible
-  $('#lookup-word').textContent = groups.length ? 'Dictionary' : showWiki ? 'Wikipedia' : 'Look up'
-  body.replaceChildren(...out)
-  body.scrollTop = 0
+  $('#lookup-tabs').hidden = !dictView && !wikiView
+  $$('#lookup-tabs button').forEach(b => b.onclick = () => show(b.dataset.lk))
+  show(preferWiki ? 'wiki' : 'dict')
   placePopover(pop, rect, doc)
 }
 function hideLookup() {
@@ -4258,7 +4552,10 @@ function showTimeLeft(fraction, time) {
   if (view?.isFixedLayout || !time) { out.textContent = p; out.title = ''; return }
   const k = ENGINE_SPEED / readingSpeed()
   const chapter = time.section * k, book = time.total * k
-  out.textContent = [p, chapter >= 0.5 ? `${fmtMin(chapter)} left in chapter` : null, `${fmtMin(book)} left in book`].filter(Boolean).join(' · ')
+  // the page label says how far you are when it has a page total; otherwise the percentage does
+  const showPct = !/ of \d/.test($('#loc-left').textContent)
+  const left = chapter >= 0.5 ? `${fmtMin(chapter)} left in chapter, ${fmtMin(book)} in book` : `${fmtMin(book)} left in book`
+  out.textContent = showPct ? `${p} read · ${left}` : left
   out.title = speedLearned()
     ? 'Time left is based on your own reading speed'
     : 'Time left is a rough estimate until you have read a few more pages'
@@ -4353,7 +4650,7 @@ function handleKey(e) {
       if (k === 'Delete' && listSel.size) { e.preventDefault(); removeSelected(); return }
       if (k === 'Escape' && listSel.size && !anyOverlayOpen() && !libPopoverOpen()) { clearListSelection(); return }
     }
-    if (k === 'Escape') hidePopovers()
+    if (k === 'Escape') { if (!libPopoverOpen() && sheetDocked()) closeInfoSheet(); else hidePopovers() }
     return
   }
   if (inField && k !== 'Escape') return
@@ -4361,6 +4658,7 @@ function handleKey(e) {
   if (k === 'Escape') {
     handled()
     if (anyOverlayOpen()) { hidePopovers(); closePanels() }
+    else if (!$('#settings').hidden) openSettings(false)
     else if ($('#reader').classList.contains('immersive')) toggleFullscreen(false)
     else backToLibrary()
   }
@@ -4404,8 +4702,27 @@ async function importFolder() {
   if (!paths.length) return
   importPaths(await storePaths(paths))
 }
-$('#lib-open').onclick = openDialog
-$('#lib-import').onclick = importFolder
+$('#lib-open').onclick = e => {
+  if (!CAN.folderImport) return openDialog()
+  e.stopPropagation()
+  const m = $('#add-menu')
+  if (!m.hidden) return void (m.hidden = true)
+  hidePopovers()
+  m.hidden = false
+  const r = $('#lib-open').getBoundingClientRect(), w = m.getBoundingClientRect().width
+  m.style.left = Math.max(8, Math.min(r.right - w, innerWidth - w - 8)) + 'px'
+  m.style.top = r.bottom + 6 + 'px'
+  if (e.detail === 0) m.querySelector('button')?.focus()
+}
+$('#add-menu').addEventListener('click', e => {
+  const act = e.target.closest('button')?.dataset.add
+  $('#add-menu').hidden = true
+  if (act === 'files') openDialog()
+  else if (act === 'folder') importFolder()
+})
+$('#add-menu').addEventListener('keydown', e => {
+  if (e.key === 'Escape') { e.stopPropagation(); $('#add-menu').hidden = true; $('#lib-open').focus() }
+})
 $('[data-action="open"]').onclick = openDialog
 $('[data-action="import"]').onclick = importFolder
 $('#lib-filter').oninput = debounce(renderLibrary, 150) // don't rebuild every card on each keystroke
@@ -4434,6 +4751,7 @@ function handleBack() {
   const dlg = $$('dialog[open]').at(-1)
   if (dlg) { if (!dlg.classList.contains('busy')) dlg.close(); return }
   if (anyOverlayOpen() || libPopoverOpen()) { hidePopovers(); closePanels(); return }
+  if (!$('#settings').hidden) { openSettings(false); return }
   if (document.body.dataset.view === 'reader' && view) {
     if ($('#reader').classList.contains('immersive')) toggleFullscreen(false)
     else backToLibrary()

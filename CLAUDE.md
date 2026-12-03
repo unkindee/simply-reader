@@ -44,7 +44,7 @@ npm run dist:linux # electron-builder --linux AppImage deb rpm → dist/SimplyRe
 | `src/renderer/index.html` | All markup: library, reader, popovers, `<dialog>`s, and the inline SVG icon sprite (`<symbol id="i-…">`) |
 | `src/renderer/app.js` (~3,650 lines) | All renderer logic, split into commented sections (see below) |
 | `src/renderer/styles.css` | All styles. Theme tokens are on `body[data-theme=…]`; newer features append their own block at the end |
-| `src/renderer/fonts/` | Atkinson Hyperlegible (OFL) |
+| `src/renderer/fonts/` | Atkinson Hyperlegible (book text), Atkinson Hyperlegible Next (the interface) and Literata (headings, book text), all OFL; see its `README.md` |
 | `vendor/foliate-js/` | Third-party engine, with a few local patches (see [Vendor patches](#vendor-patches)) |
 | `dist/` | Build output (exes, `win-unpacked/`). Git-ignored; releases are published on GitHub as `SimplyReader-Setup-<version>.exe` and `SimplyReader-Portable-<version>.exe` |
 | `docs/icon.svg` | The app icon's source: render it to the 512 px `src/renderer/icon.png` (window, installers, Linux packages; electron-builder makes the `.ico` from it). The Android launcher icon (`mobile/android/app/src/main/res/drawable/ic_launcher_*.xml`) draws the same shapes and must be changed with it |
@@ -114,6 +114,7 @@ Every key the renderer may write must be in main's `allowed` list in `library-up
 | `collections: string[]` | |
 | `pagination: { key, pages: number[], prev? }` | Cached page counts per section for the last layout key, plus `prev: { key, pages }` for the layout before it (rotation, immersive mode) |
 | `prefs` | The book's own reading settings (only `BOOK_KEYS` that differ from the defaults) |
+| `excerpt` | `{ cfi, text }`: the first words of the page last read (`excerptAt`), shown in the library's “You stopped in…” only while `cfi` is still the entry's `cfi`. Not synced |
 | `info` | Cached Book-info details: `{ v: INFO_V, description, publisher, published, language, subjects, series, isbn, sections, fixedPages, words }`. Bump `INFO_V` in app.js to force recomputation |
 | `hash`, `storedName`, `size`, `sync` | Sync only: the file's SHA-256 (books are matched across devices by it), and the change records (`sync = { life, pos, custom, coll, fin, cover, a, b }`) written by `stampChanges` on every upsert. Never sent by the renderer; `upsert` with `posAt: true` marks a position the user moved (not one restored from the library) |
 | `missing` | Recomputed by main on every `library.get` (true when the file is gone). It can end up in library.json but is never trusted from there, and backups strip it |
@@ -139,7 +140,7 @@ Every key the renderer may write must be in main's `allowed` list in `library-up
 Search for the `// -----` headers:
 
 - **settings** (`DEFAULTS`, themes, `bookCSS`, per-book layering)
-- **library**: renderLibrary, Continue reading, cards; **list view** and its multi-select; **bookshelf** (spines, generated textures); **book info**; **edit details** and online suggestions; **filters and collections**; **reading statistics**; **reading goals**; **backup & restore**
+- **library**: renderLibrary, the desk (`renderContinue`, `renderAlsoReading`), cards and their state line (`bookState`); **list view** and its multi-select; **bookshelf** (spines, generated textures); **book info**; **edit details** and online suggestions; **filters and collections** (the side rail: `renderFilters`, `libPage`, `newCollections`); **reading statistics** (a library page, `setLibPage('stats')`); **reading goals**; **backup & restore**
 - **reader**: openBook/closeBook; position persistence; relocation; **page numbers**; **image viewer**; per-section document hooks; progress footer; **page turn animation**; immersive mode; TOC; bookmarks; highlights and the selection pop-up; drawing highlights; note editor; search; panels and popovers; toolbar (including the library theme picker); pop-up placement; **footnote pop-ups**; **look-up**; **reading speed and time left**; **go to page**; keyboard; open/drop; **boot**
 
 ### Key globals
@@ -200,7 +201,7 @@ On Android the capture is native (`PixelCopy`, at CSS-pixel resolution, returned
 - Pages are counted from page-number differences on forward turns. Every jump goes through `view.renderer.goTo` (foliate's links and history too; page turns don't), which `openBookNow` wraps to set `jumping`: a relocate meanwhile, or after a layout change (`layoutKey()`), isn't a turn. In scrolled flow the distance scrolled is counted in pages (`unitsPerPage()`), not one per pause.
 - `flushReading()` sends accumulated time to `stats.add` every minute, on hide and on close.
 - The reading speed (`readingSpeed` in localStorage) is learned from page turns in size units per minute and drives "time left".
-- Goals: `goalStatus(which)` is the single source for ring maths. It's used by `renderGoals()` (stats dialog) and `renderGoalStrip()` (library row beside `#continue`). `checkDailyGoal()` shows a toast once a day; `markGoalIfMet()` suppresses it if the goal was already met.
+- Goals: `goalStatus(which)` is the single source for goal maths (ahead or behind schedule). It's used by `renderGoals()` (the stats page) and `renderGoalStrip()` (the meters at the foot of the rail). `checkDailyGoal()` shows a toast once a day; `markGoalIfMet()` suppresses it if the goal was already met.
 
 ### Book info
 
@@ -212,8 +213,11 @@ On Android the capture is native (`PixelCopy`, at CSS-pixel resolution, returned
 
 ### Dialogs and popovers
 
-- Modal features use `<dialog>` + `showModal()`: stats, backup, edit details, book info, picture viewer. Each dialog's `keydown` **stops propagation** so the global `handleKey` (on `document`) doesn't turn pages underneath.
-- Lightweight popovers (`.popover`, `hidden` attribute) are closed by `hidePopovers()` and the global `pointerdown` handler. Register new ones in both places, and in `anyOverlayOpen()` if they should block page-turn clicks.
+- **Design:** “ink on paper”. The interface has no colour of its own (`--accent` is ink); `--ribbon` (red) marks only the reader's place: progress, the current chapter, a bookmark. Keep it that way.
+- **Library layout:** `#rail` (filters, collections, Reading stats, goals, sync line, the sliders menu `#theme-pop` with theme, backup and sync) beside `#lib-main` (toolbar, `#lib-desk`, the books) or `#stats-page`. At ≤760 px the rail becomes a strip across the top. **Add books** (`#lib-open`) opens `#add-menu` where folders can be imported (desktop), otherwise the file picker directly.
+- **Reader:** the top bar fades after `IDLE_BARS` without mouse movement (`wakeBars`, desktop only). The settings panel (`#settings`, `openSettings`) docks beside the pages (`#reader.docked`, which reflow) on wide windows and isn't a popover there: pages keep turning with it open. At ≤760 px it's an overlay, closed like a popover. `scopeAll` (“Apply changes to: All books”) sends `BOOK_KEYS` changes to `G`.
+- Modal features use `<dialog>` + `showModal()`: backup, edit details, picture viewer, and book info over the reader. In the library, book info is a non-modal side sheet (`show()`, `body.sheet-docked`): a click on a card then shows that book's info, a double-click opens it. Each dialog's `keydown` **stops propagation** so the global `handleKey` (on `document`) doesn't turn pages underneath.
+- Lightweight popovers (`.popover`, `hidden` attribute) are closed by `hidePopovers()` and the global `pointerdown` handler. Pop-ups placed by `placePopover` get a pointer toward their text (`.up`/`.down`, `--cx`). Register new ones in both places, and in `anyOverlayOpen()` if they should block page-turn clicks.
 - foliate-view gets `position:absolute; inset:0` globally. The footnote pop-up overrides this for its embedded view.
 
 ## Backup and restore (`src/main.js`)

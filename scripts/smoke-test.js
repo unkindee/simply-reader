@@ -46,7 +46,7 @@ module.exports = async (win, app) => {
   // --- import three books
   const files = ['sample.epub', 'sample.pdf', 'sample.cbz'].map(f => path.join(BOOKS, f))
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: files })
-  await js(`document.querySelector('#lib-open').click()`)
+  await js(`document.querySelector('#lib-open').click(); document.querySelector('#add-menu [data-add=files]').click()`)
   check('import 3 books', await until(`return document.querySelectorAll('#lib-grid .card').length === 3`, 30000))
 
   // --- 6: the bulk bar goes away in shelf view
@@ -199,7 +199,7 @@ module.exports = async (win, app) => {
   // --- a fixed-layout EPUB: highlights are drawn, the selection pop-up sits at the text, and
   // quick turns add up
   dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(BOOKS, 'fixed.epub')] })
-  await js(`document.querySelector('#lib-open').click()`)
+  await js(`document.querySelector('#lib-open').click(); document.querySelector('#add-menu [data-add=files]').click()`)
   await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
   await sleep(2000)
   const sel = await js(`

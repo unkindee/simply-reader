@@ -61,7 +61,7 @@ module.exports = async win => {
     const BOOKS = path.join(path.dirname(DBX), 'test-books')
     execFileSync(process.execPath, [path.join(__dirname, '..', 'mobile', 'test', 'make-fixtures.mjs'), BOOKS], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'ignore' })
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: ['sample.epub', 'sample.pdf'].map(f => path.join(BOOKS, f)) })
-    await js(`document.querySelector('#lib-open').click()`)
+    await js(`document.querySelector('#lib-open').click(); document.querySelector('#add-menu [data-add=files]').click()`)
     check('import 2 books', await until(`return document.querySelectorAll('#lib-grid .card').length === 2`, 30000))
     const title = (await books()).find(b => /epub$/i.test(b.path)).title
     const f = await openAndTurn(title, 4)

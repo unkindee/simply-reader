@@ -16,7 +16,7 @@ export const isSupportedName = name => SUPPORTED_EXTS.includes(extname(name).toL
 // Every key the window may write to a library entry; anything else is dropped
 export const LIBRARY_FIELDS = ['title', 'author', 'custom', 'customCover', 'collections', 'finishedAt', 'cover', 'coverRes',
   'originalPath', 'cfi', 'fraction', 'lastOpened', 'annotations', 'bookmarks', 'chapter', 'format', 'length', 'spineColor',
-  'pagination', 'prefs', 'info']
+  'pagination', 'prefs', 'info', 'excerpt']
 
 // reading goals: minutes a day and books a year (null = no goal)
 const goalNum = (v, max) => Number.isInteger(v) && v >= 1 && v <= max ? v : null
