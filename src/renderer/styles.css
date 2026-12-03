@@ -252,6 +252,14 @@ body.sheet-docked #library { right: var(--sheet-w); }
 body.sheet-docked .desk { grid-template-columns: minmax(0, 1fr); }
 body.sheet-docked .also { display: none; }
 body.sheet-docked .lib-search { flex: 1; width: auto; }
+/* less room beside the rail (a small window, a tablet held upright): the search box shrinks, then
+   takes a row of its own above sort, views and Add books */
+@media (max-width: 1180px) { .lib-search { width: auto; flex: 1 1 140px; } }
+@media (min-width: 761px) and (max-width: 1000px) {
+  .lib-bar { flex-wrap: wrap; height: auto; padding: 16px 0 10px; row-gap: 10px; }
+  .lib-search { flex: 1 1 100%; }
+  #lib-sort { margin-right: auto; }
+}
 
 /* ---------- reading stats: a page of the library ---------- */
 .page-h { height: 76px; display: flex; align-items: center; }
@@ -472,6 +480,7 @@ body[data-theme="dark"] .sr-item mark, body[data-theme="black"] .sr-item mark { 
   --seg-on: var(--bg);
 }
 #reader.docked #stage, #reader.docked #bottombar { margin-right: var(--panel-w); }
+html.android .set-panel { box-shadow: var(--shadow); } /* over the page there, not beside it */
 .set-body { flex: 1; min-height: 0; overflow-y: auto; padding: 66px 24px 16px; }
 .set-panel .themes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .set-panel .themes button { border: 0; background: none; padding: 0; font-size: 12.5px; color: var(--muted); text-align: center; }

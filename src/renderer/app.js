@@ -4260,8 +4260,9 @@ $('#btn-search').onclick = () => openSearch()
 $('#btn-bookmark').onclick = toggleBookmark
 $('#btn-settings').onclick = e => { e.stopPropagation(); const show = $('#settings').hidden; hidePopovers(); openSettings(show) }
 
-// Text and page settings: docked beside the pages, which reflow (wide windows), or over them
-const dockSettings = matchMedia('(min-width: 761px)')
+// Text and page settings: docked beside the pages, which reflow (wide desktop windows), or over
+// them. Android keeps them over the page: a tablet would lay the whole book out again each time
+const dockSettings = api.platform === 'android' ? { matches: false, addEventListener() {} } : matchMedia('(min-width: 761px)')
 function openSettings(show = $('#settings').hidden) {
   $('#settings').hidden = !show
   $('#reader').classList.toggle('docked', show && dockSettings.matches)
