@@ -144,7 +144,7 @@ export function mergeViews(views) {
     goals.push(v.goals)
     for (const [hash, b] of Object.entries(v.books ?? {})) {
       if (!/^[0-9a-f]{64}$/.test(hash) || !b?.life) continue
-      ;(books[hash] ??= []).push(b)
+      ;(books[hash] ??= []).push({ ...b, dev: v.device?.id })
     }
   }
   const out = {}
@@ -155,11 +155,14 @@ export function mergeViews(views) {
     const m = { life, name: first.name, ext: first.ext, size: first.size ?? null, del: !!life?.del }
     if (!m.del && alive.length) {
       m.meta = first.meta
-      for (const k of ['pos', 'custom', 'coll', 'fin', 'cover']) m[k] = pickRec(alive.map(b => b[k]))
+      // the same record in several files: the device that made it decides its value (another one
+      // may repeat the record without the value, e.g. a cover whose download failed there)
+      const authored = (r, get) => { const own = r && alive.find(b => b.dev === r.by); return own && sameRec(get(own), r) ? get(own) : r }
+      for (const k of ['pos', 'custom', 'coll', 'fin', 'cover']) m[k] = authored(pickRec(alive.map(b => b[k])), b => b[k])
       for (const k of ['a', 'b']) {
         const ids = new Set(alive.flatMap(b => Object.keys(b[k] ?? {})))
         m[k] = {}
-        for (const id of ids) m[k][id] = pickRec(alive.map(b => b[k]?.[id]))
+        for (const id of ids) m[k][id] = authored(pickRec(alive.map(b => b[k]?.[id])), b => b[k]?.[id])
       }
       m.lastOpened = Math.max(0, ...alive.map(b => b.lastOpened ?? 0)) || null
     }
@@ -550,6 +553,8 @@ export function createSync(host) {
       e.customCover = false
       delete e.coverRes // made again from the book (upgradeCovers)
     })
+    // the chosen cover never arrived here (a download that failed): fetch it again
+    if (!out.coverDue && m.cover?.v && !e.customCover && sameRec(m.cover, s.cover)) out.coverDue = true
     for (const [k, field, key] of [['a', 'annotations', 'value'], ['b', 'bookmarks', 'cfi']]) {
       const recs = { ...(s[k] ?? {}) }
       const list = [...(e[field] ?? [])]

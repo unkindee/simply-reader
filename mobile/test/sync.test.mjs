@@ -215,6 +215,11 @@ test('a custom cover chosen before sync was set up travels; a missing one is tri
   fs.renameSync(path.join(TMP, 'hidden-cover'), path.join(dir, coverFile))
   await phone.sync()
   assert.equal(phone.byTitle('Delta2').customCover, true, 'tried again')
+  // a device that kept the record of a cover it never got (an older version) gets it too
+  const d2 = phone.byTitle('Delta2')
+  d2.customCover = false
+  await phone.sync()
+  assert.equal(phone.byTitle('Delta2').customCover, true, 'repaired')
   assert.equal(fs.readFileSync(path.join(phone.dir, 'covers', phone.byTitle('Delta2').id + '.jpg'), 'utf8'), 'NEWJPEG')
 })
 
