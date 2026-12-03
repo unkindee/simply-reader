@@ -671,22 +671,42 @@ const statsForWindow = async () => {
   const idByHash = new Map(Object.values(library.books).filter(b => b.hash).map(b => [b.hash, b.id]))
   return totalStats(stats, syncState.others, idByHash)
 }
+// A sign-in waiting for its code is kept in sync.json: Android often ends the app while the
+// browser is in front (low memory), and Dropbox's code only works with this verifier.
+const SIGN_IN_TIME = 30 * 60e3
+const waitingSignIn = () => {
+  const p = pendingAuth ?? syncState?.pendingAuth
+  return p?.verifier && Date.now() - (p.at ?? 0) < SIGN_IN_TIME ? p : null
+}
+const dropSignIn = async () => {
+  pendingAuth = null
+  if (syncState?.pendingAuth) { delete syncState.pendingAuth; await saveSyncState().catch(console.error) }
+}
 const syncApi = {
-  info: async () => { await loadSyncState(); return syncEngine.status() },
+  info: async () => {
+    await loadSyncState()
+    const s = syncEngine.status()
+    return !s.connected && waitingSignIn() ? { ...s, awaitingCode: true } : s
+  },
   async connect() {
     await loadSyncState()
     if (!syncHost.appKey()) throw new Error('Paste the Dropbox app key first.')
-    pendingAuth = await pkcePair()
-    await SR.openSignIn({ url: authorizeURL({ appKey: syncHost.appKey(), challenge: pendingAuth.challenge }) })
+    const pk = await pkcePair()
+    pendingAuth = { verifier: pk.verifier, at: Date.now() }
+    syncState.pendingAuth = pendingAuth
+    await saveSyncState()
+    await SR.openSignIn({ url: authorizeURL({ appKey: syncHost.appKey(), challenge: pk.challenge }) })
     return { needCode: true }
   },
   async submitCode(code) {
-    if (!pendingAuth) throw new Error('Start again with “Connect Dropbox”.')
-    await syncEngine.connect({ code, verifier: pendingAuth.verifier })
-    pendingAuth = null
+    await loadSyncState()
+    const p = waitingSignIn()
+    if (!p) throw new Error('Start again with “Connect Dropbox”.')
+    await syncEngine.connect({ code, verifier: p.verifier })
+    await dropSignIn()
     return { connected: true }
   },
-  cancel: async () => { pendingAuth = null },
+  cancel: async () => { await loadSyncState(); await dropSignIn() },
   disconnect: async opts => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() },
   now: async wait => { await syncEngine.now(typeof wait === 'number' ? wait : 0); return syncEngine.status() },
   async set(o = {}) {

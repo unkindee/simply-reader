@@ -2171,6 +2171,8 @@ async function openSyncDialog() {
   $('#sy-key-box').hidden = true // a key change left open is dropped; shown again if there's no key
   $('#sy-code-box').hidden = true
   setSyncStatus(await api.sync.info())
+  // Android: the app was ended while Dropbox's page was open; the sign-in still waits for its code
+  if (syncStatus.awaitingCode) $('#sy-code-box').hidden = false
   renderSyncDialog()
   $('#sync-dialog').showModal()
   $('#sync-dialog').focus()
@@ -2294,7 +2296,7 @@ async function onSyncEvent(ev) {
 }
 if (api.sync) {
   api.sync.onEvent(ev => onSyncEvent(ev).catch(console.error))
-  api.sync.info().then(setSyncStatus).catch(() => {})
+  api.sync.info().then(s => { setSyncStatus(s); if (s?.awaitingCode) openSyncDialog() }).catch(() => {})
   // fetch what other devices did when the app comes back to the front
   let lastPoke = 0
   const poke = () => {

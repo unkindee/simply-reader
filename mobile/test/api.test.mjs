@@ -393,3 +393,17 @@ test('sync: books, positions and removals go between a computer and this device'
   await api.sync.disconnect({ removeDeviceFile: true })
   assert.equal(fake.secrets.dropbox, undefined)
 })
+
+test('sync: a sign-in survives Android ending the app while Dropbox’s page is open', async () => {
+  let api = await loadApi()
+  if (!(await api.sync.info()).appKey) await api.sync.set({ appKey: 'testkey123456ab' })
+  assert.deepEqual(await api.sync.connect(), { needCode: true })
+  api = await loadApi() // the app was ended and started again
+  const st = await api.sync.info()
+  assert.equal(st.awaitingCode, true, 'the dialog asks for the code again')
+  await api.sync.submitCode('from dropbox')
+  assert.equal((await api.sync.info()).connected, true)
+  assert.equal((await api.sync.info()).awaitingCode, undefined)
+  assert.equal(JSON.parse(fs.readFileSync(path.join(FILES, 'sync.json'), 'utf8')).pendingAuth, undefined, 'the verifier is gone once used')
+  await api.sync.disconnect({ removeDeviceFile: true })
+})
