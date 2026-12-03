@@ -1305,6 +1305,8 @@ dialog h2, .sd-head h2, #ed-heading { font-family: var(--font-serif); }
   .nav em { margin-left: 6px; }
   .lib-main { flex: 1; padding: 0 16px 32px; }
   .lib-bar { padding: 12px 0 8px; }
+  /* sort, views and + share one row: the sort menu gives way (it sizes to its longest choice) */
+  #lib-sort { flex: 1 1 0; min-width: 0; margin-right: 0; text-overflow: ellipsis; }
   .btn span { display: none; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 22px 18px; }
   #continue { gap: 16px; }
