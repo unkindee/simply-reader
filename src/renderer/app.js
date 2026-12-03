@@ -2815,6 +2815,9 @@ new ResizeObserver(() => { if (view) { requestAnimationFrame(syncBookLayout); sc
 const BOOK_MARGIN = '44px' // the paginator's header and footer rows: running heads, page numbers
 const DESK_SIDE = 64, DESK_TOP = 6, DESK_BOTTOM = 14 // desk around the paper; the side leaves room for the arrows
 const DESK_SIDE_TOUCH = 28 // Android's page arrows are narrower (see styles.css)
+const DESK_SIDE_PHONE = 12 // phones have no arrows: just room for the page edges stacked beside the paper
+// the same line as styles.css draws (no page arrows): under 600 px on the short side
+const PHONE_SCREEN = matchMedia('(max-width: 599px), (max-height: 599px)')
 let bookLayoutOn = false
 function syncBookLayout() {
   const stage = $('#stage')
@@ -2823,7 +2826,7 @@ function syncBookLayout() {
   let w = 0, h = 0, single = false
   if (on) {
     const g = +S.gap / 100, col = +S.maxWidth
-    const side = android ? DESK_SIDE_TOUCH : DESK_SIDE
+    const side = !android ? DESK_SIDE : PHONE_SCREEN.matches ? DESK_SIDE_PHONE : DESK_SIDE_TOUCH
     h = stage.clientHeight - DESK_TOP - DESK_BOTTOM
     // The paginator's text block is min(width × (1 − gap), two columns): wider paper only adds margin.
     // It shows two columns when the block is wider than one column and its box is landscape.
