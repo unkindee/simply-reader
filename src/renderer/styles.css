@@ -252,10 +252,10 @@ body.sheet-docked #library { right: var(--sheet-w); }
 body.sheet-docked .desk { grid-template-columns: minmax(0, 1fr); }
 body.sheet-docked .also { display: none; }
 body.sheet-docked .lib-search { flex: 1; width: auto; }
-/* less room beside the rail (a small window, a tablet held upright): the search box shrinks, then
-   takes a row of its own above sort, views and Add books */
+/* less room (a small window, a tablet held upright, a phone): the search box shrinks, then takes
+   a row of its own above sort, views and Add books */
 @media (max-width: 1180px) { .lib-search { width: auto; flex: 1 1 140px; } }
-@media (min-width: 761px) and (max-width: 1000px) {
+@media (max-width: 1000px) {
   .lib-bar { flex-wrap: wrap; height: auto; padding: 16px 0 10px; row-gap: 10px; }
   .lib-search { flex: 1 1 100%; }
   #lib-sort { margin-right: auto; }
@@ -1304,8 +1304,7 @@ dialog h2, .sd-head h2, #ed-heading { font-family: var(--font-serif); }
   .nav { width: auto; height: 32px; font-size: 14px; }
   .nav em { margin-left: 6px; }
   .lib-main { flex: 1; padding: 0 16px 32px; }
-  .lib-bar { height: 64px; }
-  .lib-search { width: auto; flex: 1; }
+  .lib-bar { padding: 12px 0 8px; }
   .btn span { display: none; }
   .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 22px 18px; }
   #continue { gap: 16px; }

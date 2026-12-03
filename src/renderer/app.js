@@ -2785,7 +2785,7 @@ function excerptAt(d) {
     frag?.querySelectorAll('h1, h2, h3, h4, h5, h6, header').forEach(e => e.remove())
     const text = frag?.textContent.replace(/\s+/g, ' ').trim()
     if (!text) return null
-    let cut = text.length > 150 ? text.slice(0, 150).replace(/\s+\S*$/, '') + '…' : text
+    let cut = text.length > 150 ? text.slice(0, 150).replace(/\s+\S*$/, '').replace(/[\s,;:]+$/, '') + '…' : text
     if (/^\p{Ll}/u.test(cut)) cut = '…' + cut // the page starts mid-sentence
     return { cfi: d.cfi, text: cut }
   } catch { return null }
