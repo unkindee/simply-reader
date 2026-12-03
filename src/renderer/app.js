@@ -2780,7 +2780,10 @@ function onRelocate(e) {
 function excerptAt(d) {
   if (view?.isFixedLayout) return null
   try {
-    const text = d.range?.toString().replace(/\s+/g, ' ').trim()
+    // the words only: not a chapter heading at the top of the page
+    const frag = d.range?.cloneContents()
+    frag?.querySelectorAll('h1, h2, h3, h4, h5, h6, header').forEach(e => e.remove())
+    const text = frag?.textContent.replace(/\s+/g, ' ').trim()
     if (!text) return null
     let cut = text.length > 150 ? text.slice(0, 150).replace(/\s+\S*$/, '') + '…' : text
     if (/^\p{Ll}/u.test(cut)) cut = '…' + cut // the page starts mid-sentence

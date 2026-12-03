@@ -480,7 +480,9 @@ body[data-theme="dark"] .sr-item mark, body[data-theme="black"] .sr-item mark { 
   --seg-on: var(--bg);
 }
 #reader.docked #stage, #reader.docked #bottombar { margin-right: var(--panel-w); }
-html.android .set-panel { box-shadow: var(--shadow); } /* over the page there, not beside it */
+/* Android: over the page, not beside it; under the toolbar (its Aa closes the panel) and over the progress bar */
+html.android .set-panel { top: 56px; z-index: 4; border-top: 1px solid var(--line); box-shadow: var(--shadow); }
+html.android .set-panel .set-body { padding-top: 20px; }
 .set-body { flex: 1; min-height: 0; overflow-y: auto; padding: 66px 24px 16px; }
 .set-panel .themes { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .set-panel .themes button { border: 0; background: none; padding: 0; font-size: 12.5px; color: var(--muted); text-align: center; }
