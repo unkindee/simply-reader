@@ -56,6 +56,8 @@ Locally `./gradlew assembleRelease` with `SR_KEYSTORE` (path), `SR_KEYSTORE_PASS
 
 Copy the APK to the phone and open it (allow installing from that app when asked), or with a computer: `adb install -r SimplyReader-<version>.apk`. `-r` keeps the library when updating.
 
+Later versions install from the app: when GitHub has a newer release, the library's note offers **Update**, which downloads that release's APK, checks it against the release's `SHA256SUMS.txt` and the installed app's signing key, and opens Android's installer (`Updater.java`). The first time, Android asks to allow installs from Simply Reader; Google Play Protect may offer to scan the app.
+
 ## Testing
 
 `npm test` covers the adapter: book references and ids, import, covers, failed writes, stats, backup layout, restoring a desktop backup (re-keying ids, covers and stats, dropping page counts), a damaged backup, an interrupted restore, removing books, and sync with a simulated computer. `test/sync.test.mjs` covers the sync engine (`src/shared/sync.mjs`) with simulated devices on a fake Dropbox (`scripts/fake-dropbox.mjs`).

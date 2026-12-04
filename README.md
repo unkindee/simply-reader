@@ -69,7 +69,7 @@ The Linux packages aren't signed yet either.
 
 ### Android
 
-`SimplyReader-<version>.apk` installs on Android 9 or later, on tablets and phones (allow installs from your browser or file manager when asked). Android 8 can stay on 1.1.4. Installing a newer version over an older one keeps your library. From 1.1.4 the app is signed with its permanent key, which earlier versions accept as an update, so no reinstall is ever needed. On phones the library and the reader are laid out for a narrow screen.
+`SimplyReader-<version>.apk` installs on Android 9 or later, on tablets and phones (allow installs from your browser or file manager when asked). Android 8 can stay on 1.1.4. When a new version is out, the library offers **Update**: the app downloads it from GitHub, checks it and opens Android's installer (the first time, Android asks you to allow installs from Simply Reader). Installing a newer version over an older one keeps your library. From 1.1.4 the app is signed with its permanent key, which earlier versions accept as an update, so no reinstall is ever needed. On phones the library and the reader are laid out for a narrow screen.
 
 Double-clicking a book while Simply Reader is already open opens it in the same window.
 
@@ -258,7 +258,7 @@ Simply Reader works offline. The window that shows your books has no network acc
 - **Look up** sends the selected word to Wiktionary and Wikipedia.
 - **Edit details → Find online** sends the title and author to Apple Books and Open Library.
 - **Sync**, once you connect it, sends your books and library to your own Dropbox (its app folder only).
-- **New versions:** once a day the app asks GitHub which version is the latest, and says so above the library when there's a newer one. Nothing about you or your books is sent. Turn it off with **Tell me when there’s a new version** in the menu at the bottom of the side rail.
+- **New versions:** once a day the app asks GitHub which version is the latest, and says so above the library when there's a newer one. On Android, **Update** downloads it from GitHub and opens Android's installer. Nothing about you or your books is sent. Turn it off with **Tell me when there’s a new version** in the menu at the bottom of the side rail.
 
 ## Run from source
 
