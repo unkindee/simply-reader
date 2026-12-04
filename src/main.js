@@ -7,7 +7,7 @@ const { pathToFileURL, fileURLToPath } = require('node:url')
 const files = require('./files')
 // library rules shared with the Android version
 const { LIBRARY_FIELDS, withoutStaleCover, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
-  lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo } = require('./shared/rules.mjs')
+  lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo, RELEASES_URL, latestRelease } = require('./shared/rules.mjs')
 
 const SUPPORTED = ['.epub', '.mobi', '.azw3', '.azw', '.kf8', '.prc', '.fb2', '.fbz', '.cbz', '.pdf']
 const isSupported = p => SUPPORTED.includes(path.extname(p).toLowerCase())
@@ -614,7 +614,7 @@ const LOOKUP_UA = 'SimplyReader/1.0 (desktop e-book reader; Electron)'
 // As on Android (Net.java): redirects are followed by hand and every hop must stay on these hosts
 // (Open Library's covers are served from the Internet Archive); a stalled connection gives up after
 // 20 s, and a response is read only up to a size limit.
-const JSON_HOSTS = /^(en\.wiktionary\.org|[a-z]{2,3}\.wikipedia\.org|itunes\.apple\.com|openlibrary\.org)$/
+const JSON_HOSTS = /^(en\.wiktionary\.org|[a-z]{2,3}\.wikipedia\.org|itunes\.apple\.com|openlibrary\.org|api\.github\.com)$/
 const IMAGE_HOSTS = /^(is\d+-ssl\.mzstatic\.com|covers\.openlibrary\.org|archive\.org|ia\d+\.us\.archive\.org)$/
 // net.request, not net.fetch: only it reports each redirect before following it
 function fetchAllowed(url, image) {
@@ -1183,6 +1183,9 @@ ipcMain.handle('capture', async (_e, rect) => {
 
 // the app's version, shown beside the name in the library
 ipcMain.handle('app-version', () => app.getVersion())
+// the newest published version (the window offers it if it's newer than this one)
+// (not in test runs, which must not depend on what's published)
+ipcMain.handle('check-update', async () => !app.isPackaged && process.env.SIMPLY_READER_TEST_SCRIPT ? null : latestRelease(await fetchJSON(RELEASES_URL)))
 
 ipcMain.handle('set-fullscreen', (_e, on) => {
   const next = typeof on === 'boolean' ? on : !win.isFullScreen()

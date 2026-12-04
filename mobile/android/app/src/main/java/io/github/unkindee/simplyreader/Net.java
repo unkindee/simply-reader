@@ -18,7 +18,7 @@ final class Net {
     static final String UA = "SimplyReader/1.0 (e-book reader; Android)";
 
     // look-ups and book details (JSON)
-    private static final Pattern JSON_HOSTS = Pattern.compile("^(en\\.wiktionary\\.org|[a-z]{2,3}\\.wikipedia\\.org|itunes\\.apple\\.com|openlibrary\\.org)$");
+    private static final Pattern JSON_HOSTS = Pattern.compile("^(en\\.wiktionary\\.org|[a-z]{2,3}\\.wikipedia\\.org|itunes\\.apple\\.com|openlibrary\\.org|api\\.github\\.com)$");
     // cover images; Open Library's covers are served from the Internet Archive
     private static final Pattern IMAGE_HOSTS = Pattern.compile("^(is\\d+-ssl\\.mzstatic\\.com|covers\\.openlibrary\\.org)$");
     private static final Pattern IMAGE_REDIRECT_HOSTS = Pattern.compile("^(is\\d+-ssl\\.mzstatic\\.com|covers\\.openlibrary\\.org|archive\\.org|ia\\d+\\.us\\.archive\\.org)$");

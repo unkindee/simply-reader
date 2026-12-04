@@ -2,48 +2,13 @@ import { makeBook } from '../../vendor/foliate-js/view.js'
 import { Overlayer } from '../../vendor/foliate-js/overlayer.js'
 import * as CFI from '../../vendor/foliate-js/epubcfi.js'
 import { FootnoteHandler } from '../../vendor/foliate-js/footnotes.js'
-
-const api = window.api
-// What this platform can do. Desktop has everything; Android (mobile/web/api.js) leaves out a
-// few desktop features, whose controls are hidden (see applyCapabilities).
-const CAN = { folderImport: true, showInFolder: true, dragDrop: true, pageCapture: true, autoBackup: true, ...api.capabilities }
-const $ = s => document.querySelector(s)
-const $$ = s => [...document.querySelectorAll(s)]
-const el = (tag, props = {}, ...children) => {
-  const e = document.createElement(tag)
-  for (const [k, v] of Object.entries(props)) {
-    if (k === 'class') e.className = v
-    else if (k === 'text') e.textContent = v
-    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v)
-    else if (v != null) e.setAttribute(k, v)
-  }
-  e.append(...children.filter(c => c != null))
-  return e
-}
-const icon = id => {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
-  svg.setAttribute('class', 'ic')
-  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use')
-  use.setAttribute('href', '#' + id)
-  svg.append(use)
-  return svg
-}
-const plural = (n, word, pl = word + 's') => `${n} ${n === 1 ? word : pl}`
-const debounce = (fn, ms) => {
-  let t
-  const d = (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms) }
-  d.cancel = () => clearTimeout(t)
-  return d
-}
-// coalesce bursts (e.g. slider drags) into one call per animation frame
-const perFrame = fn => {
-  let queued = false
-  return () => { if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; fn() }) } }
-}
-
-const SUPPORTED = /\.(epub|mobi|azw3?|kf8|prc|fb2|fbz|cbz|pdf)$/i
-const pct = new Intl.NumberFormat('en', { style: 'percent' })
-const dateFmt = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric', year: 'numeric' })
+import {
+  $, $$, CAN, SUPPORTED, api, baseName, dateFmt, debounce, el, formatAuthor, hideLoading, icon, langMap, pct,
+  perFrame, plural, showLoading, stripExt, toast, wait,
+} from './util.js'
+import { closeImageViewer, hookBookImages } from './image-viewer.js'
+import { hideLookup, openLookup } from './lookup.js'
+import { hideShelfTip, renderShelf } from './shelf.js'
 
 // ---------------------------------------------------------------- settings
 const DEFAULTS = {
@@ -52,6 +17,7 @@ const DEFAULTS = {
   justify: true, hyphenate: true, override: true, pageNumbers: true,
   footerAuto: true, // progress footer hidden until the pointer is over it
   bookLayout: true, // two-page spreads drawn as an open book on a desk (see syncBookLayout)
+  checkUpdates: true, // look for a newer release once a day (see checkForUpdate)
   pdfZoom: 'fit-page', pdfDark: false, // fixed-layout pages: 'fit-page' | 'fit-width' | scale number
 }
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4]
@@ -63,8 +29,8 @@ const THEMES = {
   black: { fg: '#c9c7c1', bg: '#000000', link: '#7fa6d6', sel: '#3a3b42', dark: true },
 }
 const HL = { yellow: '#f2c94c', green: '#6fcf8e', blue: '#6aa9f0', pink: '#ee8bb5' }
-const FINISHED = 0.995 // reading progress treated as "finished"
-const inProgress = b => !!b.lastOpened && (b.fraction ?? 0) > 0 && (b.fraction ?? 0) < FINISHED
+export const FINISHED = 0.995 // reading progress treated as "finished"
+export const inProgress = b => !!b.lastOpened && (b.fraction ?? 0) > 0 && (b.fraction ?? 0) < FINISHED
 let S = { ...DEFAULTS }
 
 // fonts bundled with the app; declared inside each book page (pages are separate documents)
@@ -248,7 +214,7 @@ const setSetting = (k, v) => { assignSetting(k, v); applySettings() }
 const SEGMENTS = {
   pdfZoom: ['#set-pdfFit', String],
 }
-const CHECKBOXES = ['justify', 'hyphenate', 'override', 'pageNumbers', 'pdfDark', 'bookLayout', 'footerAuto']
+const CHECKBOXES = ['justify', 'hyphenate', 'override', 'pageNumbers', 'pdfDark', 'bookLayout', 'footerAuto', 'checkUpdates']
 // "One page", "Two pages" and "Scroll" are one choice made of two settings: flow and columns
 const layoutChoice = () => S.flow === 'scrolled' ? 'scroll' : +S.columns === 1 ? 'one' : 'two'
 function setLayoutChoice(v) {
@@ -383,22 +349,6 @@ const zoomBy = dir => view?.isFixedLayout ? zoomStep(dir) : changeFontSize(dir)
 const resetZoom = () => view?.isFixedLayout ? setSetting('pdfZoom', G.pdfZoom) : setSetting('fontSize', G.fontSize)
 
 // ---------------------------------------------------------------- helpers
-const langMap = x => !x ? '' : typeof x === 'string' ? x : x[Object.keys(x)[0]] ?? ''
-const formatAuthor = a => {
-  const one = c => typeof c === 'string' ? c : langMap(c?.name)
-  return Array.isArray(a) ? a.map(one).filter(Boolean).join(', ') : one(a)
-}
-const baseName = p => p.replace(/^sr-book:/, '').split(/[\\/]/).pop() // Android books are "sr-book:<file name>"
-const stripExt = n => n.replace(/\.[^.]+$/, '')
-
-function toast(msg, type = '', ms = 3500, action) {
-  const t = el('div', { class: 'toast ' + type + (action ? ' has-action' : '') }, el('span', { text: msg }))
-  if (action) t.append(el('button', { class: 'toast-action', text: action.label, onclick: () => { t.remove(); action.run() } }))
-  $('#toasts').append(t)
-  setTimeout(() => t.remove(), ms)
-}
-const showLoading = text => { $('#loading-text').textContent = text; $('#loading').hidden = false }
-const hideLoading = () => { $('#loading').hidden = true }
 
 // Covers are kept sharp on high-DPI screens and large cards. Bump COVER_RES to make the
 // library regenerate every stored cover (older entries are upgraded in the background).
@@ -442,7 +392,7 @@ const bookInfo = (book, fileName) => ({
 })
 
 // a cloth-binding color taken from the cover: saturated pixels count more than gray ones
-async function spineColorFrom(dataUrl) {
+export async function spineColorFrom(dataUrl) {
   try {
     const img = new Image()
     img.src = dataUrl
@@ -824,7 +774,7 @@ $('#bulk-remove').onclick = removeSelected
 // while the book info sheet is open beside the library, a click shows that book's info instead
 // (double-click or Enter opens it), so you can look through several books
 const sheetDocked = () => document.body.classList.contains('sheet-docked')
-function bindBookActions(node, b, beforeMenu) {
+export function bindBookActions(node, b, beforeMenu) {
   node.onclick = () => sheetDocked() ? openBookInfo(b) : openBook(b.path)
   node.ondblclick = () => { if (sheetDocked()) openBook(b.path) }
   node.onkeydown = e => { if (e.key === 'Enter') openBook(b.path) }
@@ -844,264 +794,6 @@ $$('#lib-mode button').forEach(b => b.onclick = () => {
   shareViewPrefs()
   renderLibrary()
 })
-
-const hashStr = s => {
-  let h = 2166136261
-  for (const c of s ?? '') h = Math.imul(h ^ c.charCodeAt(0), 16777619) >>> 0
-  return h
-}
-const measureCtx = document.createElement('canvas').getContext('2d')
-const textWidth = (text, font) => { measureCtx.font = font; return measureCtx.measureText(text).width }
-
-// ----- bookshelf textures: generated once, used as small repeating image tiles
-function makeShelfTextures() {
-  let seed = 20251107
-  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647
-  const tile = (w, h, draw) => {
-    const c = el('canvas', { width: w, height: h })
-    draw(c.getContext('2d'), w, h)
-    return `url(${c.toDataURL('image/png')})`
-  }
-  // wood grain: long wavy fibres; wave frequencies are whole cycles so the tile repeats seamlessly
-  const grain = vertical => tile(vertical ? 160 : 720, vertical ? 720 : 160, (ctx, W, H) => {
-    const L = vertical ? H : W, T = vertical ? W : H
-    for (let i = 0; i < 90; i++) {
-      const base = rnd() * T, amp = 0.6 + rnd() * 3.2, k1 = 1 + Math.floor(rnd() * 3), k2 = 3 + Math.floor(rnd() * 5)
-      const ph = rnd() * 6.28, dark = rnd() < 0.72
-      ctx.strokeStyle = dark ? `rgba(0,0,0,${0.05 + rnd() * 0.14})` : `rgba(255,236,200,${0.03 + rnd() * 0.06})`
-      ctx.lineWidth = 0.5 + rnd() * (dark ? 2.2 : 1.2)
-      ctx.beginPath()
-      for (let s = 0; s <= L; s += 6) {
-        const off = base + Math.sin(s / L * 6.283 * k1 + ph) * amp + Math.sin(s / L * 6.283 * k2 + ph * 1.7) * amp * 0.35
-        vertical ? ctx.lineTo(off, s) : ctx.lineTo(s, off)
-      }
-      ctx.stroke()
-    }
-  })
-  const noise = (size, alpha) => tile(size, size, (ctx, W, H) => {
-    const img = ctx.createImageData(W, H)
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = rnd() < 0.5 ? 0 : 255
-      img.data[i] = img.data[i + 1] = img.data[i + 2] = v
-      img.data[i + 3] = rnd() * alpha
-    }
-    ctx.putImageData(img, 0, 0)
-  })
-  const leather = tile(180, 180, ctx => {
-    for (let i = 0; i < 2600; i++) {
-      const x = rnd() * 180, y = rnd() * 180, r = 0.4 + rnd() * 2.4
-      ctx.fillStyle = rnd() < 0.8 ? `rgba(0,0,0,${0.04 + rnd() * 0.1})` : `rgba(255,255,255,${0.02 + rnd() * 0.05})`
-      ctx.beginPath(); ctx.ellipse(x, y, r, r * (0.5 + rnd()), rnd() * 3, 0, 6.29); ctx.fill()
-    }
-  })
-  const weave = tile(4, 4, ctx => {
-    ctx.fillStyle = 'rgba(255,255,255,.07)'; ctx.fillRect(0, 0, 4, 1); ctx.fillRect(0, 2, 2, 1)
-    ctx.fillStyle = 'rgba(0,0,0,.12)'; ctx.fillRect(0, 0, 1, 4); ctx.fillRect(2, 1, 1, 2)
-  })
-  const root = document.documentElement.style
-  root.setProperty('--tex-grain-h', grain(false))
-  root.setProperty('--tex-grain-v', grain(true))
-  root.setProperty('--tex-noise', noise(96, 40))
-  root.setProperty('--tex-leather', leather)
-  root.setProperty('--tex-weave', weave)
-}
-let shelfTexturesMade = false // generated on the first shelf render, not at startup
-
-const BINDINGS = ['leather', 'cloth', 'label', 'paperback']
-const EMBLEMS = ['❦', '✦', '◆', '✻', '❧', '✢', '●']
-const hslParts = c => (/hsl\(\s*([\d.]+)\s+([\d.]+)%\s+([\d.]+)%/.exec(c) ?? [0, 20, 35, 30]).slice(1).map(Number)
-const shelfGeom = new WeakMap() // spine element -> { w, h, hash } used by the shelf layout
-const spineColorPending = new Map() // book id -> promise of the color being derived from its cover
-const spineColorFailed = new Set() // cover URLs no color could be taken from (this session)
-let spineColorRunning = 0
-const spineColorQueue = []
-// run a derivation when fewer than two are running
-function spineColorSlot(fn) {
-  return new Promise(resolve => {
-    const start = () => {
-      spineColorRunning++
-      fn().then(resolve, () => resolve(null)).finally(() => { spineColorRunning--; spineColorQueue.shift()?.() })
-    }
-    if (spineColorRunning < 2) start(); else spineColorQueue.push(start)
-  })
-}
-
-function spineEl(b) {
-  const h = hashStr(b.title + b.path)
-  // thickness follows the book's length; height and binding vary per book
-  const w = b.length > 0
-    ? Math.round(Math.min(66, Math.max(22, 12 + Math.sqrt(b.length / 1000) * 1.4)))
-    : 24 + h % 20
-  const height = 176 + (h >>> 5) % 50
-  const binding = BINDINGS[(h >>> 11) % BINDINGS.length]
-  const color = b.spineColor ?? `hsl(${h % 360} 38% 30%)`
-  const f = b.fraction ?? 0
-  // spines carry the short title (no subtitle) and the author's surname
-  const title = (b.title ?? '').split(/\s*(?:[:;]|,\s*or,|\(|\s—\s)/)[0].trim() || b.title
-  const author = (b.author ?? '').split(/,|&| and /)[0].trim().split(/\s+/).at(-1) ?? ''
-
-  // vertical space taken by each binding's decorations; the rest is for lettering
-  // (padding + bands/rules + emblems + text padding, as laid out in styles.css)
-  const reserve = { leather: 92, cloth: 64, label: 72, paperback: 90 }[binding]
-  const along = height - reserve
-  const titleFont = binding === 'paperback' ? '700 100px "Segoe UI"' : '600 100px Georgia'
-  const per100 = textWidth(title, titleFont) / 100 * 1.04
-  // the author's name is shown whole or not at all (paperbacks print it in the top band)
-  const authorW = author ? textWidth(author.toUpperCase(), '600 9px "Segoe UI Variable Text", "Segoe UI"') + author.length * 1.1 + 4 : 0
-  let authorSpace = binding !== 'paperback' && w >= 28 && author && authorW <= along * 0.42 ? authorW : 0
-  const titleSpace = () => along - (authorSpace ? authorSpace + 10 : 0)
-  const fit = space => Math.min(w * 0.42, 17, space / per100)
-  let fs = fit(titleSpace())
-  if (fs < 11 && authorSpace) { authorSpace = 0; fs = fit(titleSpace()) }
-  let twoLine = false // long titles on thick spines wrap onto two lines, like real books
-  if (fs < 12 && w >= 38) {
-    const fs2 = Math.min(17, (w - 8) / 2.3, titleSpace() * 2 * 0.82 / per100)
-    if (fs2 > fs + 1) { fs = fs2; twoLine = true }
-  }
-  fs = Math.max(9, fs)
-  const bandAuthor = binding === 'paperback' && author && w >= 26 && authorW <= 30 + (w >= 34 ? 6 : 0) ? author : ''
-  const foil = binding === 'leather' || (binding === 'cloth' && (h >>> 3) % 3 === 0)
-  const emblem = EMBLEMS[(h >>> 17) % EMBLEMS.length]
-
-  const titleEl = el('span', { class: 's-title' + (twoLine ? ' two-line' : '') + (foil ? ' foil' : ''), text: title })
-  const authorEl = authorSpace ? el('span', { class: 's-author' + (foil ? ' foil' : ''), text: author }) : null
-  const parts = {
-    leather: () => [el('i', { class: 'hub' }), el('i', { class: 'hub' }),
-      el('div', { class: 's-text' }, titleEl, authorEl), el('i', { class: 'hub' }), el('i', { class: 'hub' })],
-    cloth: () => [el('i', { class: 'rule' }), el('div', { class: 's-text' }, titleEl, authorEl),
-      el('span', { class: 'emblem' + (foil ? ' foil' : ''), text: emblem }), el('i', { class: 'rule' })],
-    label: () => [el('div', { class: 's-label' }, el('div', { class: 's-text' }, titleEl, authorEl)),
-      el('span', { class: 'emblem', text: emblem })],
-    paperback: () => [el('div', { class: 'pb-band' }, bandAuthor ? el('span', { text: bandAuthor }) : null),
-      el('div', { class: 's-text' }, titleEl), el('span', { class: 'pb-logo' })],
-  }[binding]()
-
-  const spine = el('div', { class: `spine bind-${binding}` }, ...parts)
-  const book = el('div', {
-    class: 'book' + (b.missing ? ' missing' : ''), tabindex: '0', role: 'button',
-    'aria-label': `${b.title}${b.author ? ' by ' + b.author : ''}`,
-  }, spine,
-    inProgress(b) ? el('span', { class: 'bookmark' }) : null,
-    f >= FINISHED ? el('span', { class: 'done-mark', text: '✦' }) : null)
-  book.style.setProperty('--w', w + 'px')
-  book.style.setProperty('--h', height + 'px')
-  book.style.setProperty('--fs', fs.toFixed(1) + 'px')
-  book.style.setProperty('--tilt', ((h >>> 7) % 5 - 2) * 0.6 + 'deg') // bookmarks never sit perfectly straight
-  setSpineColor(book, color)
-  shelfGeom.set(book, { w, h: height, hash: h })
-  bindBookActions(book, b, hideShelfTip)
-  book.onmouseenter = book.onfocus = () => showShelfTip(b, book)
-  book.onmouseleave = book.onblur = hideShelfTip
-  // older library entries: derive the binding color from the cover once and remember it;
-  // re-renders while it runs share the same derivation instead of starting another
-  // A cover that can't be read is remembered for the session, so it isn't decoded again at
-  // every re-render; at most two covers are decoded at once (an old library's first shelf).
-  if (!b.spineColor && b.cover && !spineColorFailed.has(b.cover)) {
-    let pending = spineColorPending.get(b.id)
-    if (!pending) {
-      pending = spineColorSlot(() => spineColorFrom(b.cover)).then(c => {
-        spineColorPending.delete(b.id)
-        if (c) { b.spineColor = c; api.library.upsert(b.path, { spineColor: c }).catch(e => console.warn('spine color', e)) }
-        else spineColorFailed.add(b.cover)
-        return c
-      })
-      spineColorPending.set(b.id, pending)
-    }
-    pending.then(c => { if (c) setSpineColor(book, c) })
-  }
-  return book
-}
-function setSpineColor(book, color) {
-  const [hue, sat, light] = hslParts(color)
-  book.style.setProperty('--c', color)
-  book.style.setProperty('--ink', light >= 46 ? '#231a12' : '#f4ead6')
-  // paperbacks: a contrasting band in a lighter or darker shade of the same hue
-  const l2 = light < 40 ? Math.min(82, light + 38) : Math.max(14, light - 26)
-  book.style.setProperty('--c2', `hsl(${(hue + 18) % 360} ${Math.min(70, sat + 10)}% ${l2}%)`)
-  book.style.setProperty('--ink2', l2 >= 50 ? '#1f1812' : '#f6eedd')
-}
-
-function renderShelf(books) {
-  if (!shelfTexturesMade) { makeShelfTextures(); shelfTexturesMade = true }
-  const grid = $('#lib-grid')
-  const inner = el('div', { class: 'bc-inner' })
-  grid.append(el('div', { class: 'bookcase' },
-    el('div', { class: 'bc-crown' }),
-    el('div', { class: 'bc-body' }, el('div', { class: 'bc-post' }), inner, el('div', { class: 'bc-post' })),
-    el('div', { class: 'bc-plinth' })))
-  const avail = inner.clientWidth - 28 - 12
-  const GAP = 3
-  const geom = b => shelfGeom.get(b)
-  const rows = [[]]
-  let used = 0
-  for (const book of books.map(spineEl)) {
-    const w = geom(book).w + GAP
-    if (used + w > avail && rows.at(-1).length) { rows.push([]); used = 0 }
-    rows.at(-1).push(book)
-    used += w
-  }
-  rows.forEach((row, r) => {
-    const isLast = r === rows.length - 1
-    let free = avail - row.reduce((s, b) => s + geom(b).w + GAP, 0)
-    const items = [...row]
-    // the last shelf gets a little pile of books lying flat when there's room
-    if (isLast && row.length >= 5 && free > 270) {
-      const pile = []
-      let thick = 0
-      while (pile.length < 3 && items.length > 3 && thick + geom(items.at(-1)).w <= 150) {
-        const b = items.pop()
-        thick += geom(b).w
-        pile.unshift(b)
-      }
-      if (pile.length >= 2) {
-        const len = Math.max(...pile.map(b => geom(b).h))
-        for (const b of pile) {
-          b.classList.add('flat')
-          b.style.setProperty('--shift', ((geom(b).hash >>> 9) % 13 - 6) + 'px')
-        }
-        free += thick + pile.length * GAP - (len + 18)
-        items.push(el('div', { class: 'pile' }, ...pile.reverse()))
-      } else items.push(...pile)
-    }
-    // a book leaning against its neighbours where a shelf isn't full
-    const lastBook = items.findLast(x => x.classList.contains('book'))
-    if (lastBook && items.length > 2 && free > 70) {
-      const deg = 3 + (geom(lastBook).hash >>> 13) % 6
-      const gap = Math.ceil(geom(lastBook).h * Math.sin(deg * Math.PI / 180)) + 2
-      if (free > gap + 30) {
-        lastBook.classList.add('leaning')
-        lastBook.style.setProperty('--lean', `-${deg}deg`)
-        lastBook.style.setProperty('--lean-gap', gap + 'px')
-        free -= gap
-      }
-    }
-    // and a brass bookend holding the last shelf together
-    if (isLast && free > 60) items.push(el('div', { class: 'bookend', 'aria-hidden': 'true' }))
-    inner.append(el('div', { class: 'shelf' },
-      el('div', { class: 'shelf-books' }, ...items),
-      el('div', { class: 'board' })))
-  })
-}
-
-function showShelfTip(b, s) {
-  const tip = $('#shelf-tip')
-  const img = tip.querySelector('img')
-  if (b.cover) img.src = b.cover; else img.removeAttribute('src')
-  tip.querySelector('.t-title').textContent = b.title
-  tip.querySelector('.t-author').textContent = b.author || b.format || ''
-  const f = b.fraction ?? 0
-  tip.querySelector('.t-progress').textContent = b.missing ? 'File not found'
-    : !b.lastOpened ? 'Not started' : f >= FINISHED ? 'Finished' : `${pct.format(f)} read${b.chapter ? ' · ' + b.chapter : ''}`
-  tip.hidden = false
-  const r = s.getBoundingClientRect()
-  const { width, height } = tip.getBoundingClientRect()
-  let top = r.top - height - 16
-  if (top < 72) top = r.bottom + 10
-  tip.style.left = Math.max(8, Math.min(r.left + r.width / 2 - width / 2, innerWidth - width - 8)) + 'px'
-  tip.style.top = top + 'px'
-}
-function hideShelfTip() { $('#shelf-tip').hidden = true }
-$('#library').addEventListener('scroll', hideShelfTip, { passive: true })
 
 let lastLibWidth = 0
 const renderLibrarySoon = debounce(renderLibrary, 120)
@@ -1582,7 +1274,6 @@ $('#eds-query').addEventListener('keydown', e => {
   if (e.key === 'Enter') { e.preventDefault(); searchSuggestions(false) } // not the dialog's Save
 })
 
-
 // ----- library filters: reading state and the user's collections
 let libFilter = 'all'
 try { libFilter = localStorage.getItem('libFilter') || 'all' } catch {}
@@ -1658,7 +1349,16 @@ function renderFilters() {
     out.push(item('stats', 'Reading stats', null, 'i-stats'))
   }
   nav.replaceChildren(...out)
+  syncNavFade()
 }
+// on narrow screens the rail is a strip that scrolls sideways: fade the edge that has more
+function syncNavFade() {
+  const n = $('#lib-filters')
+  n.classList.toggle('more-left', n.scrollLeft > 2)
+  n.classList.toggle('more-right', n.scrollLeft + n.clientWidth < n.scrollWidth - 2)
+}
+$('#lib-filters').addEventListener('scroll', perFrame(syncNavFade), { passive: true })
+addEventListener('resize', perFrame(syncNavFade))
 // "New collection": the rail item becomes a text field; the collection shows (empty) until a
 // book is added to it from the book's menu
 function startNewCollection(btn) {
@@ -2518,7 +2218,7 @@ async function handlePaths(paths) {
 }
 
 // ---------------------------------------------------------------- reader
-let view = null
+export let view = null
 let current = null // { path, id, title, author }
 let lastLoc = null
 let annotations = []
@@ -2799,7 +2499,6 @@ let pager = null          // { key, pages: [per section], starts: [], total, com
 let pagerCache = new Map() // layout key -> pages array (this book only)
 let pagerJob = 0
 let pagerTimer = null
-const wait = ms => new Promise(r => setTimeout(r, ms))
 
 function layoutKey() {
   const r = $('#view-host').getBoundingClientRect()
@@ -3074,181 +2773,6 @@ function syncPageEdges(fraction) {
   stage.style.setProperty('--edge-r', (2 + 8 * (1 - f)).toFixed(1) + 'px')
 }
 
-// ----- image viewer: click a picture in a book (a map, diagram, illustration) to see it
-// full screen. Wheel, +/− or double-click zoom; drag to pan; Esc or a click outside closes.
-const iv = { s: 1, fit: 1, cap: 2, min: 1, max: 4, x: 0, y: 0, w: 0, h: 0, url: null, drag: null }
-const ivStage = $('#iv-stage'), ivImg = $('#iv-img')
-
-// the picture under a click, or null for small ornaments and pictures that are links
-function zoomableImage(target) {
-  let el = target?.closest?.('img, image, svg')
-  if (!el || el.closest('a[href]')) return null
-  if (el.localName === 'svg' && el.querySelectorAll('image').length === 1) el = el.querySelector('image')
-  const r = el.getBoundingClientRect()
-  return r.width >= 64 || r.height >= 64 ? el : null
-}
-function imageSource(el, doc) {
-  const alt = el.getAttribute('alt') || el.closest('svg')?.getAttribute('aria-label') || ''
-  const caption = (el.closest('figure')?.querySelector('figcaption')?.textContent ?? '').trim().replace(/\s+/g, ' ')
-  if (el.localName === 'img') return { src: el.currentSrc || el.src, caption: caption || alt }
-  if (el.localName === 'image') {
-    const href = el.getAttribute('href') ?? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
-    return href ? { src: new URL(href, doc.baseURI).href, caption: caption || alt } : null
-  }
-  // an inline drawing: copy it into a standalone SVG file sized as it is on the page
-  const r = el.getBoundingClientRect()
-  const svg = el.cloneNode(true)
-  svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
-  if (!svg.getAttribute('viewBox')) svg.setAttribute('viewBox', `0 0 ${r.width} ${r.height}`)
-  svg.setAttribute('width', r.width); svg.setAttribute('height', r.height)
-  const url = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml' }))
-  return { src: url, own: true, caption: caption || alt, w: r.width, h: r.height }
-}
-
-async function openImageViewer(el, doc) {
-  const src = imageSource(el, doc)
-  if (!src) return
-  hidePopovers()
-  const dlg = $('#img-viewer')
-  ivImg.removeAttribute('style')
-  ivImg.src = src.src
-  iv.url = src.own ? src.src : null
-  $('#iv-caption').textContent = src.caption
-  dlg.showModal()
-  dlg.focus()
-  try { await ivImg.decode() } catch {
-    if (!$('#img-viewer').open) return // closed before the picture was ready: not an error
-    if (!ivImg.naturalWidth) { closeImageViewer(); toast("This picture couldn't be shown", 'error'); return }
-  }
-  const vector = /svg/.test(src.src) || src.own
-  const page = el.getBoundingClientRect()
-  iv.w = ivImg.naturalWidth || src.w || page.width
-  iv.h = ivImg.naturalHeight || src.h || page.height
-  const { width: W, height: H } = ivStage.getBoundingClientRect()
-  // fit the screen; small raster pictures are enlarged at most 2×, drawings as much as fits
-  iv.cap = vector ? 12 : 2
-  iv.fit = Math.min((W - 48) / iv.w, (H - 110) / iv.h, iv.cap)
-  iv.min = Math.min(iv.fit, 1)
-  iv.max = Math.max(iv.fit * 8, vector ? iv.fit * 8 : 4)
-  ivFit(false)
-}
-function closeImageViewer() {
-  const dlg = $('#img-viewer')
-  if (dlg.open) dlg.close()
-}
-$('#img-viewer').addEventListener('close', () => {
-  ivImg.removeAttribute('src')
-  if (iv.url) URL.revokeObjectURL(iv.url)
-  iv.url = null; iv.drag = null
-  view?.renderer.focusView?.()
-})
-
-function ivRender(animate) {
-  ivImg.classList.toggle('anim', !!animate)
-  const { width: W, height: H } = ivStage.getBoundingClientRect()
-  const cw = iv.w * iv.s, ch = iv.h * iv.s
-  // a picture smaller than the screen stays centred; a bigger one can't be dragged off screen
-  iv.x = cw <= W ? (W - cw) / 2 : Math.min(0, Math.max(W - cw, iv.x))
-  iv.y = ch <= H ? (H - ch) / 2 : Math.min(0, Math.max(H - ch, iv.y))
-  ivImg.style.width = cw + 'px'
-  ivImg.style.height = ch + 'px'
-  ivImg.style.transform = `translate(${iv.x}px, ${iv.y}px)`
-  $('#iv-pct').textContent = Math.round(iv.s * 100) + '%'
-  ivStage.classList.toggle('zoomed', iv.s > iv.fit * 1.01)
-  $('#iv-out').disabled = iv.s <= iv.min * 1.001
-  $('#iv-in').disabled = iv.s >= iv.max * 0.999
-}
-function ivZoomTo(s, cx, cy, animate) {
-  const { width: W, height: H } = ivStage.getBoundingClientRect()
-  cx ??= W / 2; cy ??= H / 2
-  s = Math.min(iv.max, Math.max(iv.min, s))
-  iv.x = cx - (cx - iv.x) * (s / iv.s) // keep the point under the cursor in place
-  iv.y = cy - (cy - iv.y) * (s / iv.s)
-  iv.s = s
-  ivRender(animate)
-}
-function ivFit(animate = true) { iv.s = iv.fit; ivRender(animate) }
-const IV_STEP = 1.4
-
-ivStage.addEventListener('wheel', e => {
-  e.preventDefault()
-  const r = ivStage.getBoundingClientRect()
-  const d = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY
-  ivZoomTo(iv.s * Math.exp(-d * 0.0022), e.clientX - r.left, e.clientY - r.top)
-}, { passive: false })
-ivStage.addEventListener('dblclick', e => {
-  const r = ivStage.getBoundingClientRect()
-  if (iv.s > iv.fit * 1.01) ivFit()
-  else ivZoomTo(Math.max(iv.fit * 2.5, Math.min(1, iv.max)), e.clientX - r.left, e.clientY - r.top, true)
-})
-ivStage.addEventListener('pointerdown', e => {
-  if (e.button !== 0) return
-  iv.drag = { id: e.pointerId, x: e.clientX, y: e.clientY, ox: iv.x, oy: iv.y, moved: false }
-  ivStage.setPointerCapture(e.pointerId)
-})
-ivStage.addEventListener('pointermove', e => {
-  const d = iv.drag
-  if (!d || d.id !== e.pointerId) return
-  if (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 4) return
-  d.moved = true
-  ivStage.classList.add('dragging')
-  iv.x = d.ox + e.clientX - d.x
-  iv.y = d.oy + e.clientY - d.y
-  ivRender(false)
-})
-ivStage.addEventListener('pointerup', e => {
-  const d = iv.drag
-  if (!d || d.id !== e.pointerId) return
-  iv.drag = null
-  ivStage.classList.remove('dragging')
-  // a plain click beside the picture closes the viewer
-  if (!d.moved && e.target !== ivImg && e.detail < 2) setTimeout(() => { if (!iv.drag) closeImageViewer() }, 0)
-})
-ivStage.addEventListener('pointercancel', () => { iv.drag = null; ivStage.classList.remove('dragging') })
-$('#iv-in').onclick = () => ivZoomTo(iv.s * IV_STEP, undefined, undefined, true)
-$('#iv-out').onclick = () => ivZoomTo(iv.s / IV_STEP, undefined, undefined, true)
-$('#iv-pct').onclick = () => ivFit()
-$('#iv-close').onclick = closeImageViewer
-$('#img-viewer').addEventListener('keydown', e => {
-  e.stopPropagation() // the book underneath shouldn't turn pages
-  const k = e.key, pan = 80
-  if (k === '+' || k === '=') ivZoomTo(iv.s * IV_STEP, undefined, undefined, true)
-  else if (k === '-' || k === '_') ivZoomTo(iv.s / IV_STEP, undefined, undefined, true)
-  else if (k === '0') ivFit()
-  else if (k === 'ArrowLeft') { iv.x += pan; ivRender(true) }
-  else if (k === 'ArrowRight') { iv.x -= pan; ivRender(true) }
-  else if (k === 'ArrowUp') { iv.y += pan; ivRender(true) }
-  else if (k === 'ArrowDown') { iv.y -= pan; ivRender(true) }
-  else return
-  e.preventDefault()
-})
-addEventListener('resize', () => {
-  if (!$('#img-viewer').open || !iv.w) return
-  const atFit = iv.s <= iv.fit * 1.01
-  const { width: W, height: H } = ivStage.getBoundingClientRect()
-  iv.fit = Math.min((W - 48) / iv.w, (H - 110) / iv.h, iv.cap)
-  iv.min = Math.min(iv.fit, 1)
-  if (atFit) iv.s = iv.fit
-  ivRender(false)
-})
-
-function hookBookImages(doc) {
-  doc.addEventListener('pointerover', e => {
-    const el = zoomableImage(e.target)
-    if (el && !el.style.cursor) el.style.cursor = 'zoom-in'
-  })
-  // runs before the page-turn click handler; preventDefault stops the page turning
-  doc.addEventListener('click', e => {
-    if (e.defaultPrevented || e.button !== 0 || suppressClick || anyOverlayOpen()) return
-    const sel = doc.getSelection()
-    if (sel && !sel.isCollapsed && sel.toString().trim()) return
-    const el = zoomableImage(e.target)
-    if (!el) return
-    e.preventDefault()
-    openImageViewer(el, doc)
-  })
-}
-
 // ----- per-section document hooks
 // Where a book page (an iframe) sits in the window, and its scale: comic and fixed-layout EPUB
 // pages are drawn with a CSS scale(), so a point inside one is at off.x + x * off.k.
@@ -3322,7 +2846,7 @@ function onDocLoad({ detail: { doc, index } }) {
 }
 
 let annotationClicked = false
-let suppressClick = false
+export let suppressClick = false
 function handleDocClick(e, doc) {
   const sel = doc.getSelection()
   if (e.defaultPrevented || e.button !== 0 || (sel && !sel.isCollapsed && sel.toString().trim())) {
@@ -4232,7 +3756,7 @@ function closePanels(except) {
   }
   if (!except) $('#scrim').classList.remove('on')
 }
-function hidePopovers() {
+export function hidePopovers() {
   if (!dockSettings.matches) openSettings(false)
   $('#add-menu').hidden = true
   hideThemePop()
@@ -4247,7 +3771,7 @@ function hidePopovers() {
 }
 const libPopoverOpen = () => ['#card-menu', '#coll-pop', '#chip-menu', '#theme-pop', '#add-menu'].some(s => $(s) && !$(s).hidden)
 // the docked settings panel isn't in the way: pages turn with it open
-const anyOverlayOpen = () => (!$('#settings').hidden && !dockSettings.matches) || !$('#sel-pop').hidden || !$('#note-editor').hidden || !!$('.panel.open')
+export const anyOverlayOpen = () => (!$('#settings').hidden && !dockSettings.matches) || !$('#sel-pop').hidden || !$('#note-editor').hidden || !!$('.panel.open')
   || !$('#fn-pop').hidden || !$('#lookup-pop').hidden || !$('#goto-pop').hidden
 $('#scrim').onclick = () => closePanels()
 $$('[data-close]').forEach(b => b.onclick = () => closePanels())
@@ -4339,7 +3863,7 @@ document.addEventListener('pointerdown', e => {
 
 // ----- pop-up placement
 // rect is relative to the book page `doc` (an iframe): place the pop-up below it, or above
-function placePopover(pop, rect, doc) {
+export function placePopover(pop, rect, doc) {
   const r = doc ? rectInWindow(doc, rect) : rect
   const { width, height } = pop.getBoundingClientRect()
   let top = r.bottom + 10
@@ -4436,87 +3960,6 @@ $('#fn-goto').onclick = () => {
   const href = fnHref
   closeFootnote()
   if (view && href) { linkFollowed = true; view.goTo(href) }
-}
-
-// ----- dictionary and Wikipedia look-up
-let lookupGen = 0
-const htmlText = html => {
-  const body = new DOMParser().parseFromString(html ?? '', 'text/html').body
-  body.querySelectorAll('style, script, link, sup.reference').forEach(x => x.remove()) // Wiktionary embeds CSS
-  return body.textContent.replace(/\s+/g, ' ').trim()
-}
-const bookLang = () => (view?.language?.canonical ?? 'en').split('-')[0].toLowerCase()
-
-async function openLookup(text, rect, doc) {
-  const term = text.replace(/\s+/g, ' ').trim().replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '').slice(0, 120)
-  if (!term) return
-  const gen = ++lookupGen
-  const pop = $('#lookup-pop'), body = $('#lookup-body')
-  body.replaceChildren(el('div', { class: 'lk-status', text: `Looking up “${term}”…` }))
-  $('#lookup-links').replaceChildren()
-  $('#lookup-tabs').hidden = true
-  pop.hidden = false
-  placePopover(pop, rect, doc)
-
-  const lang = bookLang()
-  const words = term.split(' ').length
-  let failed = false
-  const fail = e => { console.warn('look-up', e); failed = true; return null }
-  const getDict = async () => {
-    if (words > 3) return null
-    // a capitalised word (e.g. at the start of a sentence) may only match another
-    // language's entry ("Police" is German): then prefer the lower-case word
-    const useful = d => d?.[lang] || d?.en
-    let d = await api.lookupDefinition(term)
-    if (!useful(d) && term !== term.toLowerCase()) d = (await api.lookupDefinition(term.toLowerCase())) ?? d
-    return d
-  }
-  const getWiki = async () => {
-    const ok = w => w && w.type !== 'disambiguation' && w.extract ? w : null
-    const local = lang !== 'en' ? ok(await api.lookupWikipedia(term, lang).catch(() => null)) : null
-    return local ?? ok(await api.lookupWikipedia(term, 'en'))
-  }
-  const [dict, wiki] = await Promise.all([getDict().catch(fail), getWiki().catch(fail)])
-  if (gen !== lookupGen || pop.hidden) return
-
-  // entries in the book's language first, then English, then whatever Wiktionary has
-  const groups = (dict?.[lang] ?? dict?.en ?? Object.values(dict ?? {})[0] ?? [])
-    .map(g => ({ ...g, defs: (g.definitions ?? []).map(d => ({ text: htmlText(d.definition), ex: htmlText(d.examples?.[0]) })).filter(d => d.text) }))
-    .filter(g => g.defs.length)
-    .slice(0, 3)
-  // two views of one pop-up: the dictionary, and Wikipedia (first for names and phrases)
-  const dictView = groups.length ? el('div', { class: 'lk-dict' }, ...groups.map((g, k) => el('div', { class: 'lk-group' },
-    k === 0 ? el('div', { class: 'lk-head' }, el('h4', { class: 'lk-word', text: term }),
-      el('span', { class: 'lk-pos', text: [g.partOfSpeech?.toLowerCase(), g.language !== 'English' ? g.language : null].filter(Boolean).join(', ') }))
-      : el('span', { class: 'lk-pos', text: [g.partOfSpeech?.toLowerCase(), g.language !== 'English' ? g.language : null].filter(Boolean).join(', ') }),
-    el('ol', { class: 'lk-defs' }, ...g.defs.slice(0, 4).map(d =>
-      el('li', {}, d.text, d.ex && d.ex.length < 200 ? el('span', { class: 'lk-ex', text: d.ex }) : null)))))) : null
-  const wikiView = wiki ? el('div', { class: 'lk-wiki' }, el('div', {},
-    el('h4', { text: htmlText(wiki.displaytitle) || wiki.title }),
-    el('p', { text: wiki.extract.length > 700 ? wiki.extract.slice(0, 700).replace(/\s\S*$/, '') + '…' : wiki.extract }))) : null
-  const preferWiki = !!wikiView && (words > 1 || !dictView || /proper noun/i.test(groups[0].partOfSpeech ?? ''))
-  const wiktionary = words <= 3 ? el('a', { target: '_blank', text: 'Open in Wiktionary',
-    href: `https://en.wiktionary.org/wiki/${encodeURIComponent(groups.length ? term : term.toLowerCase())}${groups[0]?.language ? '#' + groups[0].language.replace(/ /g, '_') : ''}` }) : null
-  const wikipedia = el('a', { target: '_blank', text: 'Open in Wikipedia',
-    href: wiki?.content_urls?.desktop?.page ?? `https://${lang}.wikipedia.org/w/index.php?search=${encodeURIComponent(term)}` })
-  const show = tab => {
-    const v = tab === 'wiki' ? wikiView : dictView
-    body.replaceChildren(v ?? el('div', { class: 'lk-status', text: failed
-      ? 'Couldn’t reach Wiktionary or Wikipedia. Check your internet connection.'
-      : tab === 'wiki' ? `Wikipedia has no article on “${term}”.` : `No definition found for “${term}”.` }))
-    body.scrollTop = 0
-    $$('#lookup-tabs button').forEach(b => b.classList.toggle('active', b.dataset.lk === tab))
-    $('#lookup-links').replaceChildren(...[tab === 'wiki' ? wikipedia : wiktionary ?? wikipedia].filter(Boolean))
-  }
-  $('#lookup-tabs').hidden = !dictView && !wikiView
-  $$('#lookup-tabs button').forEach(b => b.onclick = () => show(b.dataset.lk))
-  show(preferWiki ? 'wiki' : 'dict')
-  placePopover(pop, rect, doc)
-}
-function hideLookup() {
-  if ($('#lookup-pop').hidden) return
-  lookupGen++
-  $('#lookup-pop').hidden = true
 }
 
 // ----- reading speed and time left
@@ -4784,9 +4227,54 @@ function applyCapabilities() {
   }
 }
 
+// ---------------------------------------------------------------- new versions
+// Once a day, if allowed (the library menu): the latest release on GitHub. While it's newer than
+// this version, a line above the library offers its page; "Not now" hides that version.
+let appVersion = null
+const UPDATE_EVERY = 24 * 3600e3
+const newerVersion = (a, b) => {
+  const pa = String(a).split('.').map(Number), pb = String(b).split('.').map(Number)
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0)
+  return false
+}
+const stored = k => { try { return localStorage.getItem(k) } catch { return null } }
+const store = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v) } catch {} }
+async function checkForUpdate(force) {
+  if (G.checkUpdates && api.checkUpdate && appVersion && (force || Date.now() - (+stored('updateCheckedAt') || 0) >= UPDATE_EVERY)) {
+    try {
+      const r = await api.checkUpdate()
+      store('updateCheckedAt', String(Date.now()))
+      store('updateLatest', r ? JSON.stringify(r) : null)
+    } catch {} // offline: next time
+  }
+  showUpdateNote()
+}
+function showUpdateNote() {
+  let r = null
+  try { r = JSON.parse(stored('updateLatest') ?? 'null') } catch {}
+  const show = !!(G.checkUpdates && appVersion && r?.version && /^https:\/\/github\.com\//.test(r.url ?? '')
+    && newerVersion(r.version, appVersion) && stored('updateDismissed') !== r.version)
+  $('#update-note').hidden = !show
+  if (!show) return
+  $('#update-text').textContent = `Simply Reader ${r.version} is available.`
+  $('#update-link').href = r.url
+}
+$('#update-later').onclick = () => {
+  try { store('updateDismissed', JSON.parse(stored('updateLatest')).version) } catch {}
+  showUpdateNote()
+}
+$('#update-link').addEventListener('click', () => setTimeout(showUpdateNote))
+$('#set-checkUpdates').addEventListener('change', e => { if (e.target.checked) store('updateDismissed', null); checkForUpdate(e.target.checked) })
+setInterval(() => checkForUpdate(), 6 * 3600e3)
+
 // ---------------------------------------------------------------- boot
 applyCapabilities()
-api.getVersion?.().then(v => { if (v) $('#app-version').textContent = 'v' + v }).catch(() => {})
+api.getVersion?.().then(v => {
+  if (!v) return
+  $('#app-version').textContent = 'v' + v
+  appVersion = v
+  setTimeout(() => checkForUpdate(), 8000) // after the library is up, and not in its way
+}).catch(() => {})
 // Android keeps its splash screen up until api.ready(): the first thing seen is the library (or
 // the reader) in the saved theme, not the page half set up. Called once, also if startup fails.
 let readySent = false

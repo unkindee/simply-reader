@@ -82,6 +82,15 @@ export const ymd = (d = new Date()) => `${d.getFullYear()}-${pad2(d.getMonth() +
 export const ymdhm = (d = new Date()) => `${ymd(d)} ${pad2(d.getHours())}.${pad2(d.getMinutes())}`
 
 // ---------- look-ups and book details (the network calls themselves are platform-specific)
+// New versions: the latest release on GitHub, read from its public API (no account, nothing sent
+// but the request). Only a release page of this repository is ever offered as the link.
+export const RELEASES_URL = 'https://api.github.com/repos/unkindee/simply-reader/releases/latest'
+export function latestRelease(j) {
+  const version = /^v?(\d+\.\d+\.\d+)$/.exec(String(j?.tag_name ?? ''))?.[1]
+  if (!version || j.draft || j.prerelease) return null
+  return { version, url: `https://github.com/unkindee/simply-reader/releases/tag/v${version}` }
+}
+
 export const lookupTerm = t => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 120)
 export const definitionURL = word => `https://en.wiktionary.org/api/rest_v1/page/definition/${encodeURIComponent(word)}?redirect=true`
 export const wikipediaURL = (title, lang) => {

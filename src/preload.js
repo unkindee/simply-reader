@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('api', {
   showInFolder: p => ipcRenderer.invoke('show-in-folder', p),
   setFullscreen: on => ipcRenderer.invoke('set-fullscreen', on),
   getVersion: () => ipcRenderer.invoke('app-version'),
+  checkUpdate: () => ipcRenderer.invoke('check-update'),
   capture: rect => ipcRenderer.invoke('capture', rect),
   saveText: (name, text) => ipcRenderer.invoke('save-text', name, text),
   // sync between devices through Dropbox (src/shared/sync.mjs)

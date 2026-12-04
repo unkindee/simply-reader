@@ -68,6 +68,7 @@
   </aside>
 
   <div id="lib-main" class="lib-main">
+    <div id="update-note" class="update-note" hidden role="status"><span id="update-text"></span><a id="update-link" target="_blank" rel="noopener">Download</a><button id="update-later" class="link" type="button">Not now</button></div>
     <header id="lib-toolbar" class="lib-bar">
       <div class="lib-search">
         <svg class="ic"><use href="#i-search"/></svg>
@@ -557,6 +558,8 @@
   <hr>
   <button id="lib-backup" type="button"><svg class="ic"><use href="#i-backup"/></svg>Backup &amp; restore…</button>
   <button id="lib-sync-menu" type="button"><svg class="ic"><use href="#i-sync"/></svg>Sync between devices…</button>
+  <hr>
+  <label class="tp-check" title="Once a day Simply Reader asks GitHub for the newest version; nothing about you or your books is sent"><span>Tell me when there’s a new version</span><input type="checkbox" class="sw" id="set-checkUpdates"></label>
 </div>
 
 <!-- Add books: files or a whole folder -->

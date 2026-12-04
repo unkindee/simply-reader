@@ -339,6 +339,13 @@ body.sheet-docked .lib-search { flex: 1; width: auto; }
 /* the running heads over the pages carry the title and chapter */
 #reader.heads .titles { visibility: hidden; }
 
+/* a phone held upright: every button must fit, so Contents keeps only its icon */
+@media (max-width: 480px) {
+  #topbar { padding: 0 6px; }
+  #btn-toc { width: 36px; padding: 0; }
+  #btn-toc span { display: none; }
+}
+
 #bottombar { gap: 18px; padding: 0 32px; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 #loc-left, #loc-right { white-space: nowrap; }
 #loc-right { text-align: right; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; min-width: 0; }
@@ -612,6 +619,13 @@ body.fxl.is-pdf #settings .pdf-only { display: flex; }
 /* the rail's menu: theme, backup, sync */
 #theme-pop { padding: 12px 8px 6px; }
 .tp-title { font-size: 12.5px; color: var(--muted); margin: 0 6px 10px; }
+.tp-check { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 6px 8px; font-size: 13.5px; color: var(--text); cursor: pointer; }
+/* a newer version is out: one quiet line above the library */
+.update-note { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; margin-top: 16px; padding: 9px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 13.5px; }
+.update-note[hidden] { display: none; }
+.update-note span { flex: 1 1 auto; min-width: 0; }
+.update-note a { color: var(--text); font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+.update-note .link { font-size: 13.5px; }
 .tp-row { display: flex; gap: 8px; padding: 0 6px; }
 .tp-opt { display: flex; flex-direction: column; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: var(--muted); font-size: 12px; cursor: pointer; border-radius: 8px; }
 .tp-opt .swatch { display: grid; place-items: center; width: 58px; height: 42px; }
@@ -1293,26 +1307,40 @@ dialog h2, .sd-head h2, #ed-heading { font-family: var(--font-serif); }
 @media (max-width: 760px) {
   #library { display: flex; flex-direction: column; }
   body.sheet-docked #library { right: 0; }
-  .rail { flex: none; flex-direction: row; flex-wrap: wrap; align-items: center; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px 8px; }
-  .brand { padding: 4px 4px 8px; font-size: 18px; }
-  .rail-foot { order: 1; margin: 0 0 0 auto !important; padding: 0 0 6px; border: 0; }
+  .rail { flex: none; flex-direction: row; flex-wrap: wrap; align-items: center; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); padding: 6px 12px 4px; }
+  .brand { padding: 2px 4px 4px; font-size: 18px; }
+  .rail-foot { order: 1; margin: 0 0 0 auto !important; padding: 0 0 2px; border: 0; }
   .goal-strip { display: none !important; }
   .sync-line span { display: none; }
   .sync-line { padding: 4px 6px; }
   .rail-nav { order: 2; width: 100%; flex-direction: row; overflow-x: auto; gap: 4px; scrollbar-width: none; }
+  .rail-nav::-webkit-scrollbar { display: none; }
+  /* the strip scrolls sideways: its edges fade where there's more (syncNavFade) */
+  .rail-nav.more-right { mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
+  .rail-nav.more-left { mask-image: linear-gradient(to right, transparent, #000 36px); }
+  .rail-nav.more-left.more-right { mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent); }
   .rail-nav h3, .rail-nav .nav-new { display: none; }
   .nav { width: auto; height: 32px; font-size: 14px; }
   .nav em { margin-left: 6px; }
   .lib-main { flex: 1; padding: 0 16px 32px; }
-  .lib-bar { padding: 12px 0 8px; }
+  .lib-bar { padding: 10px 0 6px; row-gap: 8px; }
   /* sort, views and + share one row: the sort menu gives way (it sizes to its longest choice) */
   #lib-sort { flex: 1 1 0; min-width: 0; margin-right: 0; text-overflow: ellipsis; }
   .btn span { display: none; }
-  .grid { grid-template-columns: repeat(auto-fill, minmax(104px, 1fr)); gap: 22px 18px; }
-  #continue { gap: 16px; }
-  .now-cover, .now-cover .cover { width: 84px; }
-  .now-text h1 { font-size: 24px; }
-  .now-text blockquote { font-size: 16px; }
+  .grid { grid-template-columns: repeat(auto-fill, minmax(92px, 1fr)); gap: 20px 14px; }
+  /* the book you're reading stays first, but small enough that the library shows below it */
+  .desk { padding-bottom: 20px; }
+  #continue { gap: 14px; }
+  .now-cover, .now-cover .cover { width: 72px; }
+  .now-cover .pbar { margin-top: 8px; }
+  .now-text h1 { font-size: 20px; }
+  .now-text .by { font-size: 13.5px; margin-top: 2px; }
+  .now-text .where { margin: 10px 0 2px; font-size: 12.5px; }
+  .now-text blockquote { font-size: 15px; line-height: 1.4; margin-bottom: 12px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+  .now-text .by + .go { margin-top: 12px; }
+  .now-text .go { gap: 6px 12px; font-size: 12.5px; }
+  .now-text .go .btn { height: 34px; padding: 0 14px; font-size: 14px; }
+  .shelf-h { margin: 18px 0 12px; }
   .stats-grid { grid-template-columns: minmax(0, 1fr); }
   .figs div + div { padding-left: 12px; }
   #info-dialog { padding: 22px 18px; }

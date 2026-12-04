@@ -7,7 +7,7 @@
 // A book's id is sha1(ref).slice(0, 16), the desktop formula applied to the ref.
 import {
   LIBRARY_FIELDS, withoutStaleCover, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
-  lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo,
+  lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo, RELEASES_URL, latestRelease,
 } from '../shared/rules.mjs'
 import { createSync, stampChanges, ownStatsByHash, totalStats, pkcePair, authorizeURL, validAppKey, DROPBOX_APP_KEY } from '../shared/sync.mjs'
 
@@ -809,6 +809,7 @@ window.api = {
   showInFolder: unavailable('Show in folder'),
   setFullscreen,
   getVersion: async () => (await info()).version ?? null, // versionName, from package.json at build time
+  checkUpdate: async () => latestRelease(await fetchJSON(RELEASES_URL)),
   capture,
   saveText: async (name, text) => {
     const safe = String(name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 150)
