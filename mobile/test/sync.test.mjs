@@ -26,6 +26,12 @@ test('pickRec: newest wins; the main device wins a conflict; a change made after
   assert.equal(pickRec([P, skewed]), skewed)
   assert.equal(pickRec([{ at: 0, by: 'pc', pri: 1 }, { at: 0, by: 't', base: 0 }]).by, 'pc', 'legacy tie: main device')
   assert.equal(pickRec([{ at: 5, by: 'a', base: 0 }, { at: 7, by: 'b', base: 0 }]).by, 'b', 'no main device: newest')
+  const ahead = (x, y) => x.v.fraction > y.v.fraction
+  const PC = { at: 100, by: 'pc', pri: 1, v: { fraction: 0.2 } }
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.7 } }], ahead).by, 'p', 'first sync, newer and further: kept')
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.1 } }], ahead).by, 'pc', 'first sync, behind: PC')
+  assert.equal(pickRec([PC, { at: 50, by: 'p', base: 0, v: { fraction: 0.7 } }], ahead).by, 'pc', 'first sync, older: PC')
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 50, v: { fraction: 0.7 } }], ahead).by, 'pc', 'had synced before: PC')
 })
 
 test('books and positions go from the PC to the tablet', async () => {
@@ -158,6 +164,24 @@ test('a tablet joining with its own library: the PC wins shared books, its own b
   await pc.sync()
   assert.ok(pc.byTitle('Gamma'), 'phone-only book added to the PC')
   assert.equal(pc.byTitle('Alpha').fraction, 0.4)
+})
+
+test('a device joining further on in a book it read more recently keeps its page; the PC follows', async () => {
+  const pcBeta = pc.addBook('Epsilon.epub', 'epsilon book contents')
+  pc.read(pcBeta.id, 0.2)
+  await pc.sync()
+  const reader = device('Reader', { primary: false, dropbox })
+  const r = reader.addBook('Epsilon.epub', 'epsilon book contents') // read here, after the PC, before connecting
+  reader.upsert(r.id, { cfi: 'epubcfi(/6/70!)', fraction: 0.7, lastOpened: tick() })
+  await reader.connect()
+  assert.equal(reader.byTitle('Epsilon').fraction, 0.7, 'its own further page stays')
+  await pc.sync()
+  assert.equal(pc.byTitle('Epsilon').fraction, 0.7, 'the PC moves to it')
+  // after that the PC's own later move wins, even going back
+  pc.read(pcBeta.id, 0.1)
+  await pc.sync(); await reader.sync()
+  assert.equal(reader.byTitle('Epsilon').fraction, 0.1)
+  assert.equal(pc.byTitle('Epsilon').fraction, 0.1)
 })
 
 test('stats are never counted twice; goals follow', async () => {

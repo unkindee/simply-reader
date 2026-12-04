@@ -32,7 +32,11 @@ const textHash = t => { let a = 0x811c9dc5, b = 0x01000193; for (let i = 0; i < 
 
 // The winning record of one value. Main devices win conflicts: a record made elsewhere beats
 // the newest main-device record only if it was made after that device had merged it.
-export function pickRec(cands) {
+// ahead(x, y), for reading positions: a device's first sync (base 0, it never saw a main-device
+// file) keeps a position that's newer than the main device's and further on, so reading done on
+// a phone before it was connected isn't sent back. Once the main device took it, its later
+// moves are newer and win again.
+export function pickRec(cands, ahead) {
   cands = cands.filter(r => r && typeof r.at === 'number')
   if (!cands.length) return null
   const newer = (x, y) => x.at !== y.at ? x.at > y.at
@@ -44,8 +48,11 @@ export function pickRec(cands) {
   if (!mains.length) return newest(cands)
   const P = newest(mains)
   const after = cands.filter(r => !r.pri && r.base > 0 && r.base >= P.at)
-  return after.length ? newest(after) : P
+  if (after.length) return newest(after)
+  const first = ahead ? cands.filter(r => !r.pri && !r.base && r.at > P.at && ahead(r, P)) : []
+  return first.length ? newest(first) : P
 }
+const furtherOn = (x, y) => (x.v?.fraction ?? 0) > (y.v?.fraction ?? 0)
 
 // ---------------------------------------------------------------- local changes
 // Called for every library write (desktop library-upsert, the Android adapter's upsert), with
@@ -158,7 +165,7 @@ export function mergeViews(views) {
       // the same record in several files: the device that made it decides its value (another one
       // may repeat the record without the value, e.g. a cover whose download failed there)
       const authored = (r, get) => { const own = r && alive.find(b => b.dev === r.by); return own && sameRec(get(own), r) ? get(own) : r }
-      for (const k of ['pos', 'custom', 'coll', 'fin', 'cover']) m[k] = authored(pickRec(alive.map(b => b[k])), b => b[k])
+      for (const k of ['pos', 'custom', 'coll', 'fin', 'cover']) m[k] = authored(pickRec(alive.map(b => b[k]), k === 'pos' ? furtherOn : null), b => b[k])
       for (const k of ['a', 'b']) {
         const ids = new Set(alive.flatMap(b => Object.keys(b[k] ?? {})))
         m[k] = {}
