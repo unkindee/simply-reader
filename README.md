@@ -69,7 +69,7 @@ The Linux packages aren't signed yet either.
 
 ### Android
 
-`SimplyReader-<version>.apk` installs on Android tablets and phones (allow installs from your browser or file manager when asked). Installing a newer version over an older one keeps your library. It's signed with a test key until a release key exists.
+`SimplyReader-<version>.apk` installs on Android tablets and phones (allow installs from your browser or file manager when asked). Installing a newer version over an older one keeps your library. From 1.1.4 the app is signed with its permanent key, which earlier versions accept as an update, so no reinstall is ever needed. On phones the library and the reader are laid out for a narrow screen.
 
 Double-clicking a book while Simply Reader is already open opens it in the same window.
 
@@ -178,7 +178,7 @@ Reading time counts only while a book is open, the window is visible, and you're
 - Books added on one device appear on the others; a book removed on one is removed everywhere (removing many at once asks first).
 - Reading positions, highlights, notes, bookmarks, collections, edited details and custom covers follow you. If you read further on another device while a book is open, a note offers to go there.
 - Reading stats and goals count every device's reading, once.
-- One device is the **main device** (a computer, by default): when two devices change the same thing before they sync, its version is kept.
+- One device is the **main device** (a computer, by default): when two devices change the same thing before they sync, its version is kept. The exception is a device's first sync: if you read further on it, more recently, before connecting it, it keeps its page and the others follow.
 - Simply Reader only sees its own folder in your Dropbox (**Apps › <your app's name>**). Disconnecting keeps everything on the device.
 
 ### PDFs and comics
@@ -253,11 +253,12 @@ DRM-protected Kindle and Adobe books can't be opened; only DRM-free files work.
 
 ## Privacy
 
-Simply Reader works offline. The window that shows your books has no network access at all. Only three features go online, and only when you use them:
+Simply Reader works offline. The window that shows your books has no network access at all. Only these features go online, and only when you use them:
 
 - **Look up** sends the selected word to Wiktionary and Wikipedia.
 - **Edit details → Find online** sends the title and author to Apple Books and Open Library.
 - **Sync**, once you connect it, sends your books and library to your own Dropbox (its app folder only).
+- **New versions:** once a day the app asks GitHub which version is the latest, and says so above the library when there's a newer one. Nothing about you or your books is sent. Turn it off with **Tell me when there’s a new version** in the menu at the bottom of the side rail.
 
 ## Run from source
 
@@ -277,4 +278,4 @@ Close any running copy of Simply Reader before `npm run dist`, otherwise the bui
 - Fonts, all under the SIL Open Font License (`src/renderer/fonts/`, each with its `OFL.txt`):
   - **Atkinson Hyperlegible** and **Atkinson Hyperlegible Next** by the Braille Institute (book text and the interface).
   - **Literata** by TypeTogether for Google (headings and book text).
-- Online services, used only on request: Wiktionary and Wikipedia (Wikimedia), Apple Books search, Open Library.
+- Online services, used only on request: Wiktionary and Wikipedia (Wikimedia), Apple Books search, Open Library; GitHub for the version check.

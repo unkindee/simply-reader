@@ -40,15 +40,17 @@ The version comes from the root `package.json`: `versionName` is the version and
 
 ### Release signing
 
-Release builds are signed with a key that's never in the repository. Create it once, keep two backups and its password in a password manager: losing it means users have to uninstall (which deletes their library) to install a newer version.
+Release builds are signed with a key that's never in the repository. It was made once (1.1.4); keep two backups and its password in a password manager: losing it means users have to uninstall (which deletes their library) to install a newer version.
 
 ```
 keytool -genkeypair -v -keystore simply-reader.keystore -alias simplyreader -keyalg RSA -keysize 4096 -validity 36500
 ```
 
-Locally: set `SR_KEYSTORE` (path), `SR_KEYSTORE_PASSWORD`, `SR_KEY_ALIAS` and `SR_KEY_PASSWORD`, then `./gradlew assembleRelease`. On GitHub: add the keystore as the secret `SR_KEYSTORE_BASE64` (`base64 -w0 simply-reader.keystore`) plus the three other secrets; the workflow then signs the release APK with it. Without the secrets the release APK is signed with the debug key below, like the debug APK, so the two install over each other.
+On GitHub the keystore is the secret `SR_KEYSTORE_BASE64` (`base64 -w0 simply-reader.keystore`), with `SR_KEYSTORE_PASSWORD`, `SR_KEY_ALIAS` and `SR_KEY_PASSWORD`.
 
-Debug builds on GitHub use a debug key kept in the Actions cache, so one debug build installs over the previous one. The cache expires after 7 days without builds; after that the next debug APK needs an uninstall first.
+**Key rotation.** Up to 1.1.3 every APK was signed with a debug key kept in the Actions cache. To move to the release key without anyone uninstalling, the workflow signs both APKs again with `apksigner` after Gradle: the v3 signature (Android 9 and later) with the release key and `android/signing-lineage`, the proof signed by the old key that the new one replaces it (`--rotation-min-sdk-version 28`); the v2 signature (Android 8) with the old key, now the secret `SR_OLD_KEYSTORE_BASE64`. The lineage holds certificates, no keys, so it's in the repository. Debug and release APKs are signed alike and install over each other.
+
+Locally `./gradlew assembleRelease` with `SR_KEYSTORE` (path), `SR_KEYSTORE_PASSWORD`, `SR_KEY_ALIAS` and `SR_KEY_PASSWORD` signs with the release key only, without the lineage: such an APK installs only where no earlier version is.
 
 ## Installing
 
