@@ -200,6 +200,17 @@ async function checkSize(size, first) {
     await js(win, `document.querySelector('#update-later').click()`)
     if (!await until(win, `document.querySelector('#update-note').hidden`)) throw new Error('still shown')
   })
+  if (first) await step('switching “Tell me when there’s a new version” on asks GitHub now', async () => {
+    const asked = async () => (await win.webContents.executeJavaScript('window.__fake')).http.filter(u => /api\.github\.com\/repos\/[^/]+\/[^/]+\/releases\/latest/.test(u)).length
+    const before = await asked()
+    await js(win, `const sw = document.querySelector('#set-checkUpdates')
+      sw.click(); sw.click()
+      return sw.checked`)
+    for (let i = 0; i < 30 && await asked() === before; i++) await wait(100)
+    await wait(300)
+    if (await asked() !== before + 1) throw new Error(`GitHub was asked ${await asked() - before} times, not once`)
+    if (!await js(win, `return document.querySelector('#set-checkUpdates').checked`)) throw new Error('the switch is off')
+  })
   // the sample book carries a script, an event handler and a javascript: link that must never run
   if (await js(win, `return document.body.dataset.pwned ?? null`)) fail(`${size.name}: content inside a book ran`)
   win.destroy()

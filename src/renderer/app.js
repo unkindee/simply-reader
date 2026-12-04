@@ -4314,7 +4314,13 @@ $('#update-link').addEventListener('click', e => {
     $('#update-text').textContent = `Simply Reader ${link.dataset.version} is ready.`
   })
 })
-$('#set-checkUpdates').addEventListener('change', e => { if (e.target.checked) store('updateDismissed', null); checkForUpdate(e.target.checked) })
+// Switching it on checks now. The setting is saved here first: initSettingsUI's own handler is
+// added later (at boot), so it runs after this one, and the check would still see it off.
+$('#set-checkUpdates').addEventListener('change', e => {
+  setSetting('checkUpdates', e.target.checked)
+  if (e.target.checked) store('updateDismissed', null)
+  checkForUpdate(e.target.checked)
+})
 setInterval(() => checkForUpdate(), 6 * 3600e3)
 
 // ---------------------------------------------------------------- boot

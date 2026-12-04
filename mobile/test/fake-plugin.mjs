@@ -15,7 +15,7 @@ const { writeZip, openZip } = require('../../src/zip.js')
 // { FILES, CACHE, OUT, TMP }: the app's files and cache folders, where saved documents go, and
 // the folder for the fake Dropbox. extra: more plugin methods (or replacements).
 export function fakePlugin({ FILES, CACHE, OUT, TMP }, extra = {}) {
-  const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null, updates: [] }
+  const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null, updates: [], http: [] }
   const listeners = {}
   let dbx = null
   const fakeDbx = () => (dbx ??= fakeDropbox(path.join(TMP, 'dropbox')))
@@ -67,7 +67,7 @@ export function fakePlugin({ FILES, CACHE, OUT, TMP }, extra = {}) {
       for (const it of o.items) { const d = resolve(o.destRoot ?? 'files', it.dest); fs.mkdirSync(path.dirname(d), { recursive: true }); await z.extract(it.name, d) }
       return { bytes: 0 }
     },
-    setChrome: async () => {}, setImmersive: async o => ({ on: o.on }), httpGet: async () => ({ status: 404 }),
+    setChrome: async () => {}, setImmersive: async o => ({ on: o.on }), httpGet: async o => { fake.http.push(o.url); return { status: 404 } },
     // sync: Dropbox calls go to the fake Dropbox (scripts/fake-dropbox.mjs) in TMP/dropbox
     dropbox: async o => {
       let body = o.body == null ? null : Buffer.from(o.body)
