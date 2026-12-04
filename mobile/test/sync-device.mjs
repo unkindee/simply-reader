@@ -81,7 +81,12 @@ export function device(name, { primary = false, dropbox }) {
     fs.writeFileSync(p, text)
     return d.upsert(idOf(p), { path: p, title: file.replace(/\.\w+$/, ''), author: 'A. Writer', format: 'EPUB' })
   }
-  d.read = (id, fraction) => { tick(); return d.upsert(id, { cfi: `epubcfi(/6/${Math.round(fraction * 100)}!)`, fraction, chapter: 'Ch', lastOpened: clock, posAt: true }) }
+  // text: the first words of that page, which the window saves with the position
+  d.read = (id, fraction, text) => {
+    tick()
+    const cfi = `epubcfi(/6/${Math.round(fraction * 100)}!)`
+    return d.upsert(id, { cfi, fraction, chapter: 'Ch', lastOpened: clock, ...(text ? { excerpt: { cfi, text } } : {}), posAt: true })
+  }
   d.remove = id => { tick(); const e = d.lib.books[id]; d.engine.noteRemoved(e); delete d.lib.books[id] }
   d.byTitle = t => Object.values(d.lib.books).find(b => b.title === t)
   d.connect = async () => { await d.engine.connect({ code: 'x', verifier: 'v' }); await d.engine.now() }

@@ -48,7 +48,7 @@ keytool -genkeypair -v -keystore simply-reader.keystore -alias simplyreader -key
 
 On GitHub the keystore is the secret `SR_KEYSTORE_BASE64` (`base64 -w0 simply-reader.keystore`), with `SR_KEYSTORE_PASSWORD`, `SR_KEY_ALIAS` and `SR_KEY_PASSWORD`.
 
-**Key rotation.** Up to 1.1.3 every APK was signed with a debug key kept in the Actions cache. To move to the release key without anyone uninstalling, the workflow signs both APKs again with `apksigner` after Gradle: the v3 signature (Android 9 and later) with the release key and `android/signing-lineage`, the proof signed by the old key that the new one replaces it (`--rotation-min-sdk-version 28`); the v2 signature (Android 8) with the old key, now the secret `SR_OLD_KEYSTORE_BASE64`. The lineage holds certificates, no keys, so it's in the repository. Debug and release APKs are signed alike and install over each other.
+**Key rotation.** Up to 1.1.3 every APK was signed with a debug key kept in the Actions cache. To move to the release key without anyone uninstalling, the workflow signs both APKs again with `apksigner` after Gradle: the release key and `android/signing-lineage`, the proof signed by the old key that the new one replaces it (`--rotation-min-sdk-version 28`). Android 9 and later check it, which is why the app needs Android 9 from 1.1.5 (1.1.4 was the last for Android 8, signed with the old key as well). The lineage holds certificates, no keys, so it's in the repository; it was made once and is never made again. The old key isn't needed for builds any more, but the user keeps it. Debug and release APKs are signed alike and install over each other.
 
 Locally `./gradlew assembleRelease` with `SR_KEYSTORE` (path), `SR_KEYSTORE_PASSWORD`, `SR_KEY_ALIAS` and `SR_KEY_PASSWORD` signs with the release key only, without the lineage: such an APK installs only where no earlier version is.
 
@@ -80,4 +80,4 @@ On a device or emulator (BlueStacks works: Settings → Advanced → Android Deb
 
 ## Requirements
 
-Android 8 (API 26) or later with an up-to-date Android System WebView (Chromium 117 or later: the reader uses `Object.groupBy`, `color-mix()` and `:has()`). Tested in BlueStacks 5 (Android 9, WebView 129).
+Android 9 (API 28) or later with an up-to-date Android System WebView (Chromium 117 or later: the reader uses `Object.groupBy`, `color-mix()` and `:has()`). Tested in BlueStacks 5 (Android 9, WebView 129).

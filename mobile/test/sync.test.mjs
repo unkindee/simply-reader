@@ -70,6 +70,19 @@ test('reading on the tablet moves the PC to the newer page; the open book is tol
   assert.equal(tab.byTitle('Alpha').fraction, 0.6)
 })
 
+test('the first words of the page travel with the position, and only with it', async () => {
+  const ta = tab.byTitle('Alpha')
+  tab.read(ta.id, 0.65, 'It was a dark and stormy night')
+  await tab.sync(); await pc.sync()
+  assert.deepEqual(pc.byTitle('Alpha').excerpt, { cfi: 'epubcfi(/6/65!)', text: 'It was a dark and stormy night' })
+  // a page from a version that sends no words: the old words aren't shown for it
+  pc.read(pc.byTitle('Alpha').id, 0.66)
+  await pc.sync(); await tab.sync()
+  const t = tab.byTitle('Alpha')
+  assert.equal(t.fraction, 0.66)
+  assert.notEqual(t.excerpt?.cfi, t.cfi)
+})
+
 test('a conflict (both read the same book before syncing) goes to the PC', async () => {
   const pb = pc.byTitle('Beta'), tb = tab.byTitle('Beta')
   pc.read(pb.id, 0.3)

@@ -54,6 +54,11 @@ export function pickRec(cands, ahead) {
 }
 const furtherOn = (x, y) => (x.v?.fraction ?? 0) > (y.v?.fraction ?? 0)
 
+// A position as synced: with the first words of that page (the library's "You stopped in…"),
+// only while they belong to it. Older versions ignore the extra field.
+const posValue = e => ({ cfi: e.cfi ?? null, fraction: e.fraction ?? 0, chapter: e.chapter ?? null,
+  ...(e.excerpt?.text && e.excerpt.cfi === e.cfi ? { excerpt: String(e.excerpt.text).slice(0, 200) } : {}) })
+
 // ---------------------------------------------------------------- local changes
 // Called for every library write (desktop library-upsert, the Android adapter's upsert), with
 // the entry before and after the write. Records what the user changed; a write that changes
@@ -64,7 +69,7 @@ export function stampChanges(prev, next, data, ctx) {
   const s = next.sync = { ...(prev?.sync ?? {}) }
   if (!prev) s.life = rec(ctx)
   const changed = (k, f) => !prev ? f(next) != null && json(f(next)) !== json(f({})) : json(f(prev)) !== json(f(next))
-  if (data.posAt) s.pos = rec(ctx, { v: { cfi: next.cfi ?? null, fraction: next.fraction ?? 0, chapter: next.chapter ?? null } })
+  if (data.posAt) s.pos = rec(ctx, { v: posValue(next) })
   if (changed('custom', e => e.custom)) s.custom = rec(ctx)
   if (changed('coll', e => e.collections ?? [])) s.coll = rec(ctx)
   if (changed('fin', e => e.finishedAt ?? null)) s.fin = rec(ctx)
@@ -94,7 +99,7 @@ export function deviceView(lib, state, ctx, own) {
     if (!e?.hash || books[e.hash]) continue
     const s = e.sync ?? {}
     const r = (k, at) => s[k] ?? legacyRec(ctx, at)
-    const pos = s.pos ?? (e.cfi || e.fraction ? { ...legacyRec(ctx, e.lastOpened), v: { cfi: e.cfi ?? null, fraction: e.fraction ?? 0, chapter: e.chapter ?? null } } : null)
+    const pos = s.pos ?? (e.cfi || e.fraction ? { ...legacyRec(ctx, e.lastOpened), v: posValue(e) } : null)
     const cover = r('cover')
     const notes = (k, list) => {
       const out = {}
@@ -537,8 +542,15 @@ export function createSync(host) {
     }
     take('life', () => false)
     take('pos', v => {
-      if (!v || (v.cfi === e.cfi && v.fraction === e.fraction)) return false
+      if (!v) return false
+      const quote = typeof v.excerpt === 'string' && v.excerpt && v.cfi ? { cfi: v.cfi, text: v.excerpt.slice(0, 200) } : null
+      if (v.cfi === e.cfi && v.fraction === e.fraction) {
+        // the same page: only its words may be new here (a device on an older version sent none)
+        if (quote && e.excerpt?.cfi !== v.cfi) e.excerpt = quote
+        return false
+      }
       e.cfi = v.cfi ?? null; e.fraction = v.fraction ?? 0; e.chapter = v.chapter ?? null
+      if (quote) e.excerpt = quote
       e.lastOpened = Math.max(e.lastOpened ?? 0, m.lastOpened ?? 0) || null
       out.moved = { id: e.id, fraction: e.fraction, chapter: e.chapter, device: host.state().devices?.[m.pos.by]?.name ?? null }
     })

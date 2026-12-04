@@ -69,7 +69,7 @@ The Linux packages aren't signed yet either.
 
 ### Android
 
-`SimplyReader-<version>.apk` installs on Android tablets and phones (allow installs from your browser or file manager when asked). Installing a newer version over an older one keeps your library. From 1.1.4 the app is signed with its permanent key, which earlier versions accept as an update, so no reinstall is ever needed. On phones the library and the reader are laid out for a narrow screen.
+`SimplyReader-<version>.apk` installs on Android 9 or later, on tablets and phones (allow installs from your browser or file manager when asked). Android 8 can stay on 1.1.4. Installing a newer version over an older one keeps your library. From 1.1.4 the app is signed with its permanent key, which earlier versions accept as an update, so no reinstall is ever needed. On phones the library and the reader are laid out for a narrow screen.
 
 Double-clicking a book while Simply Reader is already open opens it in the same window.
 
