@@ -168,6 +168,9 @@ async function writeZip(dest, entries) {
     end.writeUInt16LE(Math.min(central.length, MAX16), 8); end.writeUInt16LE(Math.min(central.length, MAX16), 10)
     end.writeUInt32LE(Math.min(cdSize, MAX32), 12); end.writeUInt32LE(Math.min(cdAt, MAX32), 16)
     await put(end)
+    // on the disk before the rename: a safety copy is relied on as soon as it exists (a restore
+    // then deletes the books it replaced), so a power loss must not leave a named but empty zip
+    await fh.sync()
     await fh.close()
   } catch (e) {
     await fh.close().catch(() => {})
@@ -272,7 +275,8 @@ async function openZip(file) {
       const check = checker(e.size)
       const source = e.csize ? createReadStream(file, { start, end: start + e.csize - 1, highWaterMark: CHUNK }) : Readable.from([])
       try {
-        await pipeline(source, ...(e.method === 8 ? [zlib.createInflateRaw()] : []), check, createWriteStream(dest))
+        // flushed as it closes: a restore deletes the books these replace right after the swap
+        await pipeline(source, ...(e.method === 8 ? [zlib.createInflateRaw()] : []), check, createWriteStream(dest, { flush: true }))
           .catch(err => { throw err.message === 'too much data' || err.code?.startsWith('Z_') ? damaged(name) : err })
         if (check.bytes !== e.size || (check.crc >>> 0) !== e.crc) throw damaged(name)
       } catch (err) {

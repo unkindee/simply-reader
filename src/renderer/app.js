@@ -841,7 +841,11 @@ $('#card-menu').addEventListener('click', async e => {
   else if (action === 'edit') openEditDialog(b)
   else if (action === 'collections') openCollections(b, menuAnchor)
   else if (action === 'folder') api.showInFolder(b.path).catch(() => toast('File not found', 'error'))
-  else if (action === 'reset') { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }); refreshLibrary() }
+  else if (action === 'reset') {
+    try { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }) }
+    catch (e) { console.error(e); toast('Couldn’t mark it as unread', 'error') }
+    refreshLibrary()
+  }
   else if (action === 'remove') {
     if (!confirm(`Remove “${b.title}” from the library${syncOn() ? ' on all your devices' : ''}?
 
@@ -1458,24 +1462,32 @@ async function renameCollection(from, to) {
   if (!to || to === from) return renderLibrary()
   if (newCollections.delete(from)) newCollections.add(to)
   const books = Object.values(libCache).filter(b => collectionsOf(b).includes(from))
-  for (const b of books) {
-    const entry = await api.library.upsert(b.path, { collections: [...new Set(collectionsOf(b).map(x => x === from ? to : x))] })
-    libCache[entry.id] = { ...libCache[entry.id], ...entry }
-  }
+  const failed = await saveEach(books, b => ({ collections: [...new Set(collectionsOf(b).map(x => x === from ? to : x))] }))
   if (libFilter === 'c:' + from) libFilter = 'c:' + to
   setLibFilter(libFilter)
+  if (failed) toast(`${plural(failed, 'book')} couldn’t be moved to “${to}”`, 'error')
 }
 async function deleteCollection(name) {
   const books = Object.values(libCache).filter(b => collectionsOf(b).includes(name))
   newCollections.delete(name)
   if (!books.length) return setLibFilter(libFilter === 'c:' + name ? 'all' : libFilter)
   if (!confirm(`Delete the collection “${name}”?\n\nThe ${plural(books.length, 'book')} in it stay in your library.`)) return
+  const failed = await saveEach(books, b => ({ collections: collectionsOf(b).filter(x => x !== name) }))
+  setLibFilter(libFilter === 'c:' + name && !failed ? 'all' : libFilter)
+  if (failed) toast(`${plural(failed, 'book')} couldn’t be taken out of “${name}”`, 'error')
+  else toast(`Deleted “${name}”`)
+}
+// the same kind of change saved for several books: one that fails doesn't stop the rest (and
+// keeps its old entry in libCache). Returns how many failed.
+async function saveEach(books, change) {
+  let failed = 0
   for (const b of books) {
-    const entry = await api.library.upsert(b.path, { collections: collectionsOf(b).filter(x => x !== name) })
-    libCache[entry.id] = { ...libCache[entry.id], ...entry }
+    try {
+      const entry = await api.library.upsert(b.path, change(b))
+      libCache[entry.id] = { ...libCache[entry.id], ...entry }
+    } catch (e) { console.error('not saved', b.path, e); failed++ }
   }
-  setLibFilter(libFilter === 'c:' + name ? 'all' : libFilter)
-  toast(`Deleted “${name}”`)
+  return failed
 }
 $('#chip-menu').addEventListener('click', e => {
   const act = e.target.closest('button')?.dataset.chip
@@ -1729,7 +1741,8 @@ function goalEditor(which) {
   const save = async v => {
     const n = Math.round(Number(v))
     if (v !== null && !(n >= 1 && n <= def.max)) { input.setCustomValidity(`Enter a number from 1 to ${def.max}`); input.reportValidity(); return }
-    goals = await api.goals.set({ ...goals, [def.key]: v === null ? null : n })
+    try { goals = await api.goals.set({ ...goals, [def.key]: v === null ? null : n }) }
+    catch (e) { console.error(e); toast('The goal couldn’t be saved', 'error'); return } // the editor stays open
     goalEditing = null
     markGoalIfMet()
     renderGoals(); renderStats()
@@ -1944,7 +1957,7 @@ $('#bk-restore').onclick = () => backupBusy('Reading the backup…', async () =>
   flushReading()
   let r
   try { r = await api.backup.restore(pick.path) }
-  finally { if (!r) restoring = false } // failed: the library is still the one shown
+  finally { if (!r) { restoring = false; askWaitingRemoval() } } // failed: the library is still the one shown
   try {
     for (const k of PREF_KEYS) localStorage.removeItem(k)
     for (const [k, v] of Object.entries(r.prefs ?? {})) if (PREF_KEYS.includes(k) && typeof v === 'string') localStorage.setItem(k, v)
@@ -2044,6 +2057,7 @@ async function connectSync(mode) {
   await syncBusy('Waiting for Dropbox… Allow Simply Reader in the page that opened.', async () => {
     await flushAll()
     const r = await api.sync.connect(mode)
+    if (r?.cancelled) { $('#sy-status').textContent = ''; return } // the dialog was closed meanwhile
     if (r?.needCode) {
       $('#sy-code-box').hidden = false
       $('#sy-use-code').hidden = true
@@ -2085,8 +2099,13 @@ $('#sy-now').onclick = () => syncBusy('Syncing…', async () => {
   setSyncStatus(await api.sync.now())
   $('#sy-status').textContent = ''
 })
-$('#sy-name').addEventListener('change', async e => setSyncStatus(await api.sync.set({ name: e.target.value })))
-$('#sy-primary').onchange = async e => setSyncStatus(await api.sync.set({ primary: e.target.checked }))
+// a change that wasn't saved puts the fields back and says why
+async function setSyncOption(o) {
+  try { setSyncStatus(await api.sync.set(o)) }
+  catch (e) { console.error(e); renderSyncDialog(); $('#sy-status').textContent = errorText(e) }
+}
+$('#sy-name').addEventListener('change', e => setSyncOption({ name: e.target.value }))
+$('#sy-primary').onchange = e => setSyncOption({ primary: e.target.checked })
 $('#sy-disconnect').onclick = () => syncBusy('', async () => {
   if (!confirm('Stop syncing this device?\n\nThe library here stays as it is. Your other devices keep syncing with each other.')) return
   setSyncStatus(await api.sync.disconnect({ removeDeviceFile: true }))
@@ -2148,16 +2167,28 @@ async function onSyncEvent(ev) {
     goals = await api.goals.get().catch(() => goals)
     renderGoalStrip()
     if (libPage === 'stats') { renderGoals(); renderStats() }
-  } else if (ev.type === 'confirm-removal') {
-    const names = ev.books.slice(0, 5).map(t => `“${t}”`).join(', ') + (ev.books.length > 5 ? ` and ${ev.books.length - 5} more` : '')
-    const who = ev.devices?.length ? ev.devices.join(' and ') : 'Another device'
-    const ok = confirm(`${who} removed ${plural(ev.books.length, 'book')}: ${names}.\n\nRemove them here too? Choose Cancel to keep them on all your devices.`)
-    api.sync.answerRemoval(ok).catch(console.error)
-  }
+  } else if (ev.type === 'confirm-removal') askRemoval(ev)
 }
+// Another device removed many books at once: remove them here too? Each question is asked once
+// in this window, and the answer names it (sync.mjs ignores an answer to an older question).
+const askedRemovals = new Set()
+function askRemoval(q) {
+  if (!q?.books?.length || askedRemovals.has(q.id)) return
+  askedRemovals.add(q.id)
+  const names = q.books.slice(0, 5).map(t => `“${t}”`).join(', ') + (q.books.length > 5 ? ` and ${q.books.length - 5} more` : '')
+  const who = q.devices?.length ? q.devices.join(' and ') : 'Another device'
+  const ok = confirm(`${who} removed ${plural(q.books.length, 'book')}: ${names}.\n\nRemove them here too? Choose Cancel to keep them on all your devices.`)
+  api.sync.answerRemoval(ok, q.id).catch(console.error)
+}
+// a question that came while the window couldn't ask it (a restore was running, or reloading it)
+const askWaitingRemoval = () => api.sync?.info().then(s => askRemoval(s?.removalQuestion)).catch(() => {})
 if (api.sync) {
   api.sync.onEvent(ev => onSyncEvent(ev).catch(console.error))
-  api.sync.info().then(s => { setSyncStatus(s); if (s?.awaitingCode) openSyncDialog() }).catch(() => {})
+  api.sync.info().then(s => {
+    setSyncStatus(s)
+    if (s?.awaitingCode) openSyncDialog()
+    else if (s?.removalQuestion) setTimeout(askWaitingRemoval, 2000) // once the library is up
+  }).catch(() => {})
   // fetch what other devices did when the app comes back to the front
   let lastPoke = 0
   const poke = () => {
@@ -2178,16 +2209,17 @@ async function importPaths(paths) {
   let ok = 0, failed = 0
   for (const [i, p] of todo.entries()) {
     showLoading(`Importing ${i + 1} of ${todo.length}…\n${baseName(p)}`)
+    let book = null
     try {
-      const { name, book } = await loadFile(p)
-      await api.library.upsert(p, { ...bookInfo(book, name), ...await coverFields(book) })
-      book.destroy?.()
+      const loaded = await loadFile(p)
+      book = loaded.book
+      await api.library.upsert(p, { ...bookInfo(book, loaded.name), ...await coverFields(book) })
       ok++
     } catch (e) {
       console.error(p, e)
       failed++
       discardStored(p)
-    }
+    } finally { try { book?.destroy?.() } catch {} } // also when its cover or its save failed
   }
   hideLoading()
   await refreshLibrary()
@@ -2439,13 +2471,20 @@ function flushNotes() {
     if (!notesPending && isNewest('notes', p)) { notesPending = p; toast('Couldn’t save your notes. They’ll be saved again shortly.', 'error', 5000) }
   }) : undefined
 }
-// everything pending, e.g. when the app goes to the background: Android may stop it any time after
+// everything pending, e.g. when the app goes to the background: Android may stop it any time after.
+// Not while a restore runs: the restore flushed first, and a save still pending (one that failed)
+// belongs to the library being replaced; if the restore fails, they're sent with the next flush.
 function flushAll() {
+  if (restoring) return Promise.resolve([])
   return Promise.allSettled([flushPosition(), flushBookPrefs(), flushSettings(), flushNotes(), flushReading()])
 }
 document.addEventListener('visibilitychange', () => { if (document.hidden) flushAll() })
 api.onPause?.(flushAll)
-window.addEventListener('beforeunload', () => { if (pendingPos) api.library.upsert(pendingPos.path, pendingPos.data); flushReading() })
+// desktop: main keeps what it couldn't write and tries with the next save; the reader is told once
+api.onSaveFailed?.(text => toast(text, 'error', 12000))
+// the window closing or reloading (after a restore): everything still waiting is sent now (each
+// flush sends its save at once, and main waits for saves before quitting)
+window.addEventListener('beforeunload', () => { flushAll() })
 
 // ----- relocation
 let sliderDragging = false
@@ -2668,7 +2707,7 @@ function updatePageNumbers() {
   const perSpread = feet.length || 1
   const textSpreads = Math.max(1, r.pages - 2)
   // the visible reader is the final word on its own chapter: correct the count if it differs
-  const actual = sectionPages(r, r.getContents()[0]?.doc, perSpread)
+  const actual = visiblePages(r, r.getContents()[0]?.doc, perSpread)
   if (pager.pages[index] !== actual && pager.pages[index] > 0) {
     pager.pages[index] = actual
     setPager(pager.key, pager.pages, true)
@@ -2684,7 +2723,24 @@ function updatePageNumbers() {
   left.textContent = `Page ${first}${last > first ? '–' + last : ''} of ${pager.total}`
 }
 
-const savePaginationSoon = debounce((path, pagination) => api.library.upsert(path, { pagination }), 2000)
+// The chapter on screen, measured once per layout and shape: sectionPages reads the rects of the
+// whole chapter, too slow for every page turn on a tablet. A font or a picture that loads later
+// changes the chapter's height (its body's scrollHeight is the height of all its columns stacked)
+// or how far it reaches (its body's box spans its columns), and it's measured again. (Not a
+// ResizeObserver on the body: foliate has one there, and two make Chromium report a loop.)
+const sectionChecks = new WeakMap() // chapter document -> { shape, pages }
+function visiblePages(r, doc, perSpread) {
+  const b = doc?.body, box = b?.getBoundingClientRect()
+  const shape = b && [pager.key, r.pages, perSpread, b.scrollHeight, Math.round(box.left), Math.round(box.right)].join('|')
+  const c = shape && sectionChecks.get(doc)
+  if (c?.shape === shape) return c.pages
+  const pages = sectionPages(r, doc, perSpread)
+  if (shape) sectionChecks.set(doc, { shape, pages })
+  return pages
+}
+
+const savePaginationSoon = debounce((path, pagination) => api.library.upsert(path, { pagination })
+  .catch(e => console.warn('page counts not saved', e)), 2000)
 
 // the paper is resized a frame later: resizing it inside this callback would re-trigger the paginator's own observer
 new ResizeObserver(() => { if (view) { requestAnimationFrame(syncBookLayout); schedulePagination(700) } }).observe($('#stage'))
@@ -3309,9 +3365,14 @@ function syncTocHere() {
     else { if (!small) a.append(small = el('small')); small.textContent = text }
   }
 }
-// the page each chapter starts on, once the book's pages are counted
+// the page each chapter starts on, once the book's pages are counted. Runs at every page turn:
+// left alone while the counts (a new pager each time they change) and the contents are the same.
+let tocPagesShown = null
 function syncTocPages() {
   const ready = pager?.complete && pager.key === layoutKey()
+  const shown = { counts: view?.isFixedLayout ? 'fixed' : ready ? pager : null, links: tocLinks }
+  if (tocPagesShown?.counts === shown.counts && tocPagesShown.links === shown.links) return
+  tocPagesShown = shown
   for (const link of tocLinks.values()) {
     const i = link.dataset.index
     const pg = link.querySelector('.pg')
@@ -3435,8 +3496,8 @@ $('#sel-pop').addEventListener('click', async e => {
     }
     renderHighlights(); persistNotes()
   } else if (btn.dataset.sel === 'copy') {
-    await navigator.clipboard.writeText(st.text)
-    toast('Copied', '', 1200)
+    try { await navigator.clipboard.writeText(st.text); toast('Copied', '', 1200) }
+    catch (e) { console.error(e); toast('Couldn’t copy the text', 'error') }
   } else if (btn.dataset.sel === 'search') {
     openSearch(st.text.trim().slice(0, 100), true)
   } else if (btn.dataset.sel === 'lookup') {
@@ -4240,13 +4301,16 @@ const newerVersion = (a, b) => {
 }
 const stored = k => { try { return localStorage.getItem(k) } catch { return null } }
 const store = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v) } catch {} }
+let checkingUpdate = false
 async function checkForUpdate(force) {
-  if (G.checkUpdates && api.checkUpdate && appVersion && (force || Date.now() - (+stored('updateCheckedAt') || 0) >= UPDATE_EVERY)) {
+  if (G.checkUpdates && api.checkUpdate && appVersion && !checkingUpdate && (force || Date.now() - (+stored('updateCheckedAt') || 0) >= UPDATE_EVERY)) {
+    checkingUpdate = true
     try {
       const r = await api.checkUpdate()
       store('updateCheckedAt', String(Date.now()))
       store('updateLatest', r ? JSON.stringify(r) : null)
     } catch {} // offline: next time
+    finally { checkingUpdate = false }
   }
   showUpdateNote()
 }
@@ -4322,6 +4386,9 @@ $('#set-checkUpdates').addEventListener('change', e => {
   checkForUpdate(e.target.checked)
 })
 setInterval(() => checkForUpdate(), 6 * 3600e3)
+// Android stops timers in the background and keeps the app for days: also when it comes back
+// (still at most once a day; not in the first seconds, which the check at boot waits out)
+document.addEventListener('visibilitychange', () => { if (!document.hidden && performance.now() > 10e3) checkForUpdate() })
 
 // ---------------------------------------------------------------- boot
 applyCapabilities()

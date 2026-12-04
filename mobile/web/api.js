@@ -728,7 +728,7 @@ const syncApi = {
     openRef = isRef(ref) ? ref : null
     if (was && !openRef) syncEngine.changed()
   },
-  answerRemoval: ok => syncEngine.answerRemoval(!!ok),
+  answerRemoval: (ok, id) => syncEngine.answerRemoval(!!ok, typeof id === 'number' ? id : undefined),
   onEvent: cb => { syncListeners.push(cb) },
 }
 

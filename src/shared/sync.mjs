@@ -379,14 +379,19 @@ export function createSync(host) {
   const client = dropboxClient({ http: host.http, appKey,
     getRefresh: () => host.getRefresh(), setRefresh: t => host.setRefresh(t) })
   let running = null, again = false, pushTimer = null, pullTimer = null, stopped = false
-  let busy = '', lastError = null, lastErrorKind = null, held = null // removals waiting for the user
+  let busy = '', lastError = null, lastErrorKind = null
+  // removals waiting for the user: { id, key, list (hashes), books, devices, approved }
+  let held = null, questions = 0
+  const asking = () => (held && !held.approved ? held : null)
   const status = () => {
-    const st = host.state()
+    const st = host.state(), q = asking()
     return {
       connected: !!st.connected, syncing: !!running, busy, error: lastError, errorKind: lastErrorKind,
       lastSync: st.lastSync ?? null, deviceName: st.deviceName ?? null, primary: !!host.primary(), me: host.me(),
       devices: Object.values(st.devices ?? {}).map(d => ({ ...d, me: d.id === host.me() })),
-      space: st.space ?? null, waiting: held ? held.length : 0, appKey: !!appKey(),
+      space: st.space ?? null, appKey: !!appKey(),
+      // the question still open, so a window that missed it (reloading) can ask it
+      waiting: q ? q.list.length : 0, removalQuestion: q ? { id: q.id, books: q.books, devices: q.devices } : null,
     }
   }
   const emitStatus = () => host.emit({ type: 'status', status: status() })
@@ -607,22 +612,31 @@ export function createSync(host) {
   async function applyRemovals(removals, lib) {
     const st = host.state()
     removals = removals.filter(({ e }) => !host.isOpen(e))
-    if (!removals.length) return
+    // an approval counts for the run after it only, and a question nothing is removed for any
+    // more (added back meanwhile) goes away
+    const approved = held?.approved ? new Set(held.list) : null
+    if (!removals.length) { held = null; return }
     const total = Object.keys(lib.books).length
     const many = removals.length > 5 || (removals.length >= 3 && removals.length > total * 0.2)
-    if (many && !held?.approved) {
-      held = removals.map(({ e }) => e.hash)
-      host.emit({ type: 'confirm-removal', books: removals.map(({ e }) => e.title ?? e.storedName), devices: [...new Set(removals.map(({ m }) => st.devices?.[m.life.by]?.name).filter(Boolean))] })
+    if (many && !approved) {
+      const list = removals.map(({ e }) => e.hash), key = [...list].sort().join()
+      // Asked once: the syncs that run while it's open (on desktop the dialog holds the window,
+      // and the questions would queue up behind it) see the same removals
+      if (held?.key === key) return
+      held = { id: ++questions, key, list, books: removals.map(({ e }) => e.title ?? e.storedName),
+        devices: [...new Set(removals.map(({ m }) => st.devices?.[m.life.by]?.name).filter(Boolean))] }
+      host.emit({ type: 'confirm-removal', id: held.id, books: held.books, devices: held.devices })
       return
     }
-    const approved = held?.approved ? new Set(held.list) : null
     held = null
+    let removed = 0
     for (const { e, m } of removals) {
       if (approved && !approved.has(e.hash)) continue
       ;(st.removed ??= {})[e.hash] = { life: m.life, name: e.storedName, ext: extOf(e.storedName) }
       await host.removeEntry(e)
+      removed++
     }
-    host.emit({ type: 'library', changed: [], removed: removals.length })
+    if (removed) host.emit({ type: 'library', changed: [], removed })
   }
 
   // book files and covers other devices don't have yet; books this device removed
@@ -714,16 +728,19 @@ export function createSync(host) {
       if (host.state().connected) run()
     },
     stop() { stopped = true; clearInterval(pullTimer); clearTimeout(pushTimer) },
-    // the user's answer about removals another device made
-    async answerRemoval(ok) {
-      const list = held ?? []
-      if (ok) held = { approved: true, list }
+    // The user's answer about removals another device made. `id` names the question answered:
+    // an answer to one that was replaced (more books removed meanwhile) or already answered
+    // changes nothing. Without an id it answers the question open now.
+    async answerRemoval(ok, id) {
+      const q = asking()
+      if (!q || (id != null && id !== q.id)) return
+      if (ok) held = { ...q, approved: true }
       else {
         held = null
         // keep them: this device adds them back for every device
         const lib = await host.library()
         const c = ctx()
-        for (const e of Object.values(lib.books)) if (list.includes(e.hash)) e.sync = { ...(e.sync ?? {}), life: rec(c) }
+        for (const e of Object.values(lib.books)) if (q.list.includes(e.hash)) e.sync = { ...(e.sync ?? {}), life: rec(c) }
         await host.saveLibrary()
       }
       return run()
@@ -732,6 +749,7 @@ export function createSync(host) {
       await client.exchange({ code, verifier, redirectUri })
       const st = host.state()
       st.connected = true
+      held = null
       delete st.cursor
       delete st.lastPushed
       await host.saveState()
@@ -743,6 +761,7 @@ export function createSync(host) {
       await client.revoke()
       await host.setRefresh(null)
       st.connected = false
+      held = null // a question still open is asked again after connecting, if it still applies
       for (const k of ['cursor', 'lastPushed', 'lastSync', 'space', 'spaceAt', 'covers', 'others']) delete st[k]
       await host.saveState()
       const cache = await host.cache()

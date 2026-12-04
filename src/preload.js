@@ -8,6 +8,8 @@ contextBridge.exposeInMainWorld('api', {
   readBook: p => ipcRenderer.invoke('read-book', p),
   getPendingFiles: () => ipcRenderer.invoke('get-pending-files'),
   onOpenFiles: cb => ipcRenderer.on('open-files', (_e, files) => cb(files)),
+  // a save main couldn't write (a full disk, no permission): the text to show
+  onSaveFailed: cb => ipcRenderer.on('save-failed', (_e, text) => cb(text)),
   pathForFile: file => webUtils.getPathForFile(file),
   library: {
     get: () => ipcRenderer.invoke('library-get'),
@@ -67,7 +69,7 @@ contextBridge.exposeInMainWorld('api', {
     now: wait => ipcRenderer.invoke('sync-now', wait),
     set: o => ipcRenderer.invoke('sync-set', o),
     reading: p => ipcRenderer.invoke('sync-reading', p),
-    answerRemoval: ok => ipcRenderer.invoke('sync-answer', ok),
+    answerRemoval: (ok, id) => ipcRenderer.invoke('sync-answer', ok, id),
     onEvent: cb => ipcRenderer.on('sync-event', (_e, ev) => cb(ev)),
   },
 })

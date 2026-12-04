@@ -164,6 +164,64 @@ test('many removals at once wait for the user', async () => {
   assert.equal(tab.byTitle('Book 0'), undefined)
 })
 
+test('a removal question is asked once; a repeated or late answer changes nothing', async () => {
+  for (let i = 0; i < 6; i++) pc.addBook(`Gone ${i}.epub`, `gone ${i}`)
+  await pc.sync(); await tab.sync()
+  for (let i = 0; i < 6; i++) pc.remove(pc.byTitle(`Gone ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  await tab.sync() // still unanswered (on desktop the dialog holds the window meanwhile)
+  const asks = tab.events.filter(e => e.type === 'confirm-removal')
+  assert.equal(asks.length, 1, 'asked once')
+  assert.equal(tab.engine.status().waiting, 6)
+  assert.deepEqual(tab.engine.status().removalQuestion?.books, asks[0].books, 'the question can be asked again from the status')
+  // the same answer twice at once (the question shown twice): removed once, and sync goes on
+  await Promise.all([tab.engine.answerRemoval(true, asks[0].id), tab.engine.answerRemoval(true, asks[0].id)])
+  await tab.sync()
+  assert.equal(tab.byTitle('Gone 0'), undefined)
+  assert.equal(tab.events.find(e => e.type === 'library' && e.removed)?.removed, 6)
+  assert.equal(tab.engine.status().waiting, 0)
+  assert.equal(tab.engine.status().removalQuestion, null)
+
+  // a question replaced by a newer one (one more book removed meanwhile): its answer changes nothing
+  for (let i = 0; i < 7; i++) pc.addBook(`Next ${i}.epub`, `next ${i}`)
+  await pc.sync(); await tab.sync()
+  for (let i = 0; i < 6; i++) pc.remove(pc.byTitle(`Next ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  const first = tab.events.find(e => e.type === 'confirm-removal')
+  pc.remove(pc.byTitle('Next 6').id)
+  await pc.sync(); await tab.sync()
+  const second = tab.events.filter(e => e.type === 'confirm-removal').at(-1)
+  assert.notEqual(second.id, first.id)
+  assert.equal(second.books.length, 7)
+  await tab.engine.answerRemoval(false, first.id)
+  await tab.engine.answerRemoval(true, first.id)
+  assert.ok(tab.byTitle('Next 0'), 'answers to the older question change nothing')
+  await tab.engine.answerRemoval(true, second.id)
+  assert.equal(tab.byTitle('Next 6'), undefined)
+  await tab.sync()
+
+  // books added back before the answer: the question goes away, and a late OK removes nothing
+  for (let i = 0; i < 6; i++) pc.addBook(`Back ${i}.epub`, `back ${i}`)
+  await pc.sync(); await tab.sync()
+  for (let i = 0; i < 6; i++) pc.remove(pc.byTitle(`Back ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  const stale = tab.events.find(e => e.type === 'confirm-removal')
+  assert.equal(stale?.books.length, 6)
+  tick()
+  for (let i = 0; i < 6; i++) pc.addBook(`Back ${i}.epub`, `back ${i}`)
+  await pc.sync(); await tab.sync()
+  assert.equal(tab.engine.status().removalQuestion, null, 'nothing to ask about any more')
+  await tab.engine.answerRemoval(true, stale.id)
+  await tab.sync()
+  assert.ok(tab.byTitle('Back 0'), 'a late answer removes nothing')
+})
+
 test('a tablet joining with its own library: the PC wins shared books, its own books are added', async () => {
   const phone = device('Phone', { primary: false, dropbox })
   const p = phone.addBook('Alpha.epub', 'alpha book contents') // the same book, read elsewhere before sync

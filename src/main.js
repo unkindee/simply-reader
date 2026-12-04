@@ -103,10 +103,27 @@ const writeJSON = (file, data) => {
     // flushed before the rename, so a power loss can't leave a renamed but empty file
     await fs.writeFile(tmp, JSON.stringify(w.data), { flush: true })
     await files.rename(tmp, file)
+    failing.delete(file)
   })
   return (w.running = w.next)
 }
-const logWriteError = file => e => console.error('write failed', file, e)
+// Most saves only log a failure: the data stays in memory and the file's next save writes it.
+// The window is told too, once when a file starts failing (until it saves again), or a full disk
+// would lose everything since the last save at quit without anyone knowing.
+const failing = new Set()
+const saveFailText = (file, e) => {
+  if (unreadable.has(file)) return e.message // “… couldn’t be read, so it isn’t written over. Restart …”
+  const what = { [LIBRARY_FILE]: 'your library', [SETTINGS_FILE]: 'your settings', [STATS_FILE]: 'your reading statistics', [SYNC_FILE]: 'the sync settings' }[file] ?? 'your data'
+  const why = { ENOSPC: 'the disk is full', EDQUOT: 'the disk is full', EROFS: 'the disk is read-only', EACCES: 'no permission to write there',
+    EPERM: 'the file is locked, or there’s no permission to write there', EBUSY: 'another program is using the file' }[e?.code]
+  return `Couldn’t save ${what}${why ? ` (${why})` : ''}. Simply Reader tries again with each change.`
+}
+const logWriteError = file => e => {
+  console.error('write failed', file, e)
+  if (failing.has(file)) return
+  failing.add(file)
+  if (win && !win.isDestroyed()) win.webContents.send('save-failed', saveFailText(file, e))
+}
 // IPC calls that save something; quitting waits for them (see 'will-quit')
 const inflight = new Set()
 const tracked = fn => (...args) => {
@@ -157,11 +174,11 @@ async function findStored(name) {
   const hit = (await fs.readdir(BOOKS_DIR).catch(() => [])).find(f => f.toLowerCase() === lower)
   return hit ? path.join(BOOKS_DIR, hit) : null
 }
-const fileHash = async p => crypto.createHash('sha1').update(await fs.readFile(p)).digest('hex')
-const sameFile = async (a, b) => {
-  const [sa, sb] = await Promise.all([fs.stat(a), fs.stat(b)])
-  return sa.size === sb.size && await fileHash(a) === await fileHash(b)
-}
+// a file's SHA-256, read in pieces (a book or an installer can be hundreds of MB)
+const sha256File = file => new Promise((resolve, reject) => {
+  const h = crypto.createHash('sha256')
+  require('node:fs').createReadStream(file).on('data', c => h.update(c)).on('error', reject).on('end', () => resolve(h.digest('hex')))
+})
 // copy a book into BOOKS_DIR (or find its existing copy) and return the stored path
 // Each destination name is claimed while it's checked and written, so parallel imports never
 // write the same file (e.g. two different "Book.epub" files and a "Book (2).epub").
@@ -174,6 +191,15 @@ async function storeBook(src) {
   // Cyrillic or Chinese title is shortened, as a restore does (Windows names stay as they are)
   const base = ON_WINDOWS ? path.basename(src) : fitName(path.basename(src))
   const ext = path.extname(base), stem = path.basename(base, ext)
+  // a stored copy with the same name and size is compared by content; the book being added is
+  // hashed once, however many "name (n)" copies there are
+  let size = null, hash = null
+  const sameAsSrc = async other => {
+    size ??= (await fs.stat(src)).size
+    if ((await fs.stat(other)).size !== size) return false
+    hash ??= sha256File(src)
+    return await hash === await sha256File(other)
+  }
   for (let n = 1; ; n++) {
     const name = n === 1 ? stem + ext : `${stem} (${n})${ext}`
     const dest = path.join(BOOKS_DIR, name)
@@ -191,7 +217,7 @@ async function storeBook(src) {
         } catch (e) { await fs.rm(tmp, { force: true }); throw e }
         return dest
       }
-      if (await sameFile(src, existing)) return existing // already stored
+      if (await sameAsSrc(existing)) return existing // already stored
     } finally {
       claimedNames.delete(key)
       release()
@@ -1367,8 +1393,13 @@ ipcMain.handle('restart-to-update', async () => {
   // job object), and PowerShell started detached has no console and quits at once. So a detached
   // cmd starts it with a console of its own (minimized, then hidden). The paths are expanded by
   // cmd from the environment, so no file name is ever parsed as part of the command.
-  spawn(process.env.ComSpec || 'cmd.exe', ['/d /c start "" /min "%SR_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "%SR_SCRIPT%"'],
-    { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, env }).unref()
+  const child = spawn(process.env.ComSpec || 'cmd.exe', ['/d /c start "" /min "%SR_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "%SR_SCRIPT%"'],
+    { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, env })
+  // quit only once it runs: if it can't start, the app stays open and says so (the update stays
+  // ready for another try) instead of closing with nothing to install it
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.on('error', reject) }) // (a later error: no-op)
+    .catch(err => { throw new Error(`the updater didn’t start (${err.code ?? err.message}). Try again, or download it from the release page.`) })
+  child.unref()
   readyUpdate = null
   setTimeout(() => app.quit(), 100) // after this answer reaches the window
   return true
@@ -1438,11 +1469,6 @@ const setRefresh = async token => {
   else syncState.token = { plain: token }
   await saveSyncState()
 }
-
-const sha256File = file => new Promise((resolve, reject) => {
-  const h = crypto.createHash('sha256')
-  require('node:fs').createReadStream(file).on('data', c => h.update(c)).on('error', reject).on('end', () => resolve(h.digest('hex')))
-})
 
 // One HTTPS call to Dropbox. A response saved to a file (saveTo) is streamed; one stalled for a
 // minute gives up. Redirects are refused: Dropbox's API never sends any.
@@ -1588,16 +1614,18 @@ async function startSync() {
   }
 }
 
-// sign in: Dropbox's page in the browser, which sends the code back to a one-time local server
-let pendingAuth = null, authServers = []
-const closeAuthServers = () => { for (const s of authServers) s.close(); authServers = [] }
+// sign in: Dropbox's page in the browser, which sends the code back to a one-time local server.
+// authWait is the sign-in waiting for that answer; Cancel, closing the dialog or a new sign-in
+// ends it at once (it would otherwise hold the dialog for 5 minutes).
+let pendingAuth = null, authWait = null
+const cancelAuthWait = () => authWait?.cancel()
 ipcMain.handle('sync-info', async () => { await loadSyncState(); return syncEngine.status() })
 ipcMain.handle('sync-connect', async (_e, mode) => {
   await loadSyncState()
   if (!dropboxKey()) throw new Error('Paste the Dropbox app key first.')
   const pk = await syncLib.pkcePair()
   if (SYNC_FAKE) { await syncEngine.connect({ code: 'fake', verifier: pk.verifier }); return { connected: true } }
-  closeAuthServers()
+  cancelAuthWait()
   if (mode === 'code') {
     pendingAuth = { ...pk, redirectUri: null }
     shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge }))
@@ -1605,28 +1633,42 @@ ipcMain.handle('sync-connect', async (_e, mode) => {
   }
   const http = require('node:http')
   const got = new Promise((resolve, reject) => {
+    const wait = {}, servers = []
+    // settles once, and closes only this sign-in's servers (a late request can't end a newer one)
+    const finish = (ok, v) => {
+      if (authWait !== wait) return
+      authWait = null
+      clearTimeout(timer)
+      for (const s of servers) s.close()
+      if (ok) resolve(v); else reject(v)
+    }
+    const timer = setTimeout(() => finish(false, new Error('Dropbox didn’t answer in time. Try again.')), 5 * 60e3)
+    wait.cancel = () => finish(false, Object.assign(new Error('Sign-in cancelled'), { cancelled: true }))
+    authWait = wait
     const handler = (req, res) => {
       const q = new URL(req.url, REDIRECT_URI).searchParams
-      if (!q.has('state')) { res.writeHead(404); res.end(); return }
-      const ok = q.get('state') === pk.state && q.get('code')
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
+      // Connection: close, so no kept-alive connection outlives the server
+      if (!q.has('state')) { res.writeHead(404, { Connection: 'close' }); res.end(); return }
+      const ok = authWait === wait && q.get('state') === pk.state && q.get('code')
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' })
       res.end(`<!doctype html><meta charset="utf-8"><title>Simply Reader</title><body style="font:16px system-ui;padding:40px">${ok
         ? 'Simply Reader is connected to Dropbox. You can close this tab.' : 'Dropbox didn’t connect. Go back to Simply Reader and try again.'}</body>`)
-      closeAuthServers()
-      if (ok) resolve(q.get('code')); else reject(new Error(q.get('error_description') || 'Dropbox didn’t connect'))
+      if (ok) finish(true, q.get('code')); else finish(false, new Error(q.get('error_description') || 'Dropbox didn’t connect'))
     }
     // localhost may be 127.0.0.1 or ::1 in the browser: listen on both
     let listening = 0, failed = 0
     for (const host of ['127.0.0.1', '::1']) {
       const s = http.createServer(handler)
-      s.on('error', () => { if (++failed === 2) reject(Object.assign(new Error('port'), { port: true })) })
-      s.listen(REDIRECT_PORT, host, () => { if (++listening === 1) shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge, state: pk.state, redirectUri: REDIRECT_URI })) })
-      authServers.push(s)
+      s.on('error', () => { if (++failed === 2) finish(false, Object.assign(new Error('port'), { port: true })) })
+      s.listen(REDIRECT_PORT, host, () => {
+        if (++listening === 1 && authWait === wait) shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge, state: pk.state, redirectUri: REDIRECT_URI }))
+      })
+      servers.push(s)
     }
-    setTimeout(() => { closeAuthServers(); reject(new Error('Dropbox didn’t answer in time. Try again.')) }, 5 * 60e3)
   })
   let code
   try { code = await got } catch (e) {
+    if (e.cancelled) return { cancelled: true }
     if (e.port) { // the port is taken: Dropbox shows a code to paste instead
       pendingAuth = { ...pk, redirectUri: null }
       shell.openExternal(syncLib.authorizeURL({ appKey: dropboxKey(), challenge: pk.challenge }))
@@ -1643,7 +1685,7 @@ ipcMain.handle('sync-code', async (_e, code) => {
   pendingAuth = null
   return { connected: true }
 })
-ipcMain.handle('sync-cancel', () => { closeAuthServers(); pendingAuth = null })
+ipcMain.handle('sync-cancel', () => { cancelAuthWait(); pendingAuth = null })
 ipcMain.handle('sync-disconnect', async (_e, opts) => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() })
 ipcMain.handle('sync-now', (_e, wait) => syncEngine.now(typeof wait === 'number' ? wait : 0).then(() => syncEngine.status()))
 ipcMain.handle('sync-set', async (_e, o = {}) => {
@@ -1666,4 +1708,4 @@ ipcMain.handle('sync-reading', (_e, p) => {
   openPath = typeof p === 'string' && isSupported(p) ? path.resolve(p) : null
   if (was && !openPath) syncEngine.changed()
 })
-ipcMain.handle('sync-answer', (_e, ok) => syncEngine.answerRemoval(!!ok))
+ipcMain.handle('sync-answer', (_e, ok, id) => syncEngine.answerRemoval(!!ok, typeof id === 'number' ? id : undefined))
