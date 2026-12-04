@@ -12,7 +12,7 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import * as rules from '../../src/shared/rules.mjs'
-import { fakeDropbox } from '../../scripts/fake-dropbox.mjs'
+import { fakePlugin } from './fake-plugin.mjs'
 
 const MOBILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -24,73 +24,7 @@ for (const d of [FILES, CACHE, OUT]) fs.mkdirSync(d, { recursive: true })
 const sha16 = s => crypto.createHash('sha1').update(s).digest('hex').slice(0, 16)
 
 // ---------------------------------------------------------------- the fake plugin
-const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null }
-let dbx = null
-const fakeDbx = () => (dbx ??= fakeDropbox(path.join(TMP, 'dropbox')))
-const resolve = (root, rel) => {
-  assert.ok(typeof rel === 'string' && rel && !rel.startsWith('/') && !rel.split('/').some(p => !p || p === '.' || p === '..'), `bad path ${rel}`)
-  return path.join(root === 'cache' ? CACHE : FILES, rel)
-}
-const at = (o, key) => resolve(o[key + 'Root'] ?? o.root ?? 'files', o[key])
-const SR = {
-  info: async () => ({ filesDir: FILES.replaceAll('\\', '/'), cacheDir: CACHE.replaceAll('\\', '/'), sdk: 35 }),
-  readText: async o => { const f = at(o, 'path'); return { text: fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : null } },
-  writeText: async o => {
-    if (fake.failWrites) throw new Error('disk full')
-    const f = at(o, 'path'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f + '.tmp', o.text); fs.renameSync(f + '.tmp', f)
-  },
-  writeBase64: async o => { const f = at(o, 'path'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, Buffer.from(o.data, 'base64')) },
-  stat: async o => { const f = at(o, 'path'); const s = fs.existsSync(f) && fs.statSync(f); return { exists: !!s, dir: !!s && s.isDirectory(), size: s && s.isFile() ? s.size : 0 } },
-  list: async o => { const f = at(o, 'path'); const names = fs.existsSync(f) ? fs.readdirSync(f) : []; return { names, sizes: names.map(() => 0) } },
-  mkdir: async o => { fs.mkdirSync(at(o, 'path'), { recursive: true }) },
-  remove: async o => { fs.rmSync(at(o, 'path'), { recursive: true, force: true }) },
-  rename: async o => {
-    const from = at(o, 'from'), to = at(o, 'to')
-    if (!fs.existsSync(from)) { if (o.ifExists) return; throw new Error('Not found') }
-    fs.mkdirSync(path.dirname(to), { recursive: true }); fs.renameSync(from, to)
-  },
-  freeSpace: async () => ({ bytes: 1e12 }),
-  pickBooks: async () => { const r = fake.picks; fake.picks = []; return { refs: r, errors: [] } },
-  takeOpenedFiles: async () => ({ refs: [], errors: [] }),
-  pickFile: async o => {
-    if (!fake.pickFile) return { cancelled: true }
-    const dest = at(o, 'dest'); fs.mkdirSync(path.dirname(dest), { recursive: true }); fs.copyFileSync(fake.pickFile, dest)
-    return { cancelled: false, name: path.basename(fake.pickFile), size: fs.statSync(dest).size }
-  },
-  saveDocument: async o => {
-    const dest = path.join(OUT, o.name)
-    if (o.text != null) fs.writeFileSync(dest, o.text); else fs.copyFileSync(at(o, 'path'), dest)
-    fake.saved.push(dest)
-    return { saved: true, name: o.name }
-  },
-  zipCreate: async o => {
-    const entries = o.entries.map(e => e.text != null ? { name: e.name, data: Buffer.from(e.text) } : { name: e.name, file: resolve(e.root ?? 'files', e.path) })
-    const dest = at(o, 'dest'); fs.mkdirSync(path.dirname(dest), { recursive: true })
-    return { size: await writeZip(dest, entries) }
-  },
-  zipList: async o => { const z = await openZip(at(o, 'path')); return { names: z.names, sizes: z.names.map(() => 0) } },
-  zipReadText: async o => { const z = await openZip(at(o, 'path')); return { text: z.has(o.name) ? (await z.read(o.name)).toString('utf8') : null } },
-  zipExtract: async o => {
-    const z = await openZip(at(o, 'path'))
-    for (const it of o.items) { const d = resolve(o.destRoot ?? 'files', it.dest); fs.mkdirSync(path.dirname(d), { recursive: true }); await z.extract(it.name, d) }
-    return { bytes: 0 }
-  },
-  setChrome: async () => {}, setImmersive: async o => ({ on: o.on }), httpGet: async () => ({ status: 404 }),
-  // sync: Dropbox calls go to the fake Dropbox (scripts/fake-dropbox.mjs) in TMP/dropbox
-  dropbox: async o => {
-    let body = o.body == null ? null : Buffer.from(o.body)
-    if (o.bodyFile) body = fs.readFileSync(resolve('files', o.bodyFile.path)).subarray(o.bodyFile.offset, o.bodyFile.offset + o.bodyFile.length)
-    const r = await fakeDbx().handle({ url: o.url, headers: o.headers, body })
-    if (o.saveTo && r.status === 200) { const f = resolve('files', o.saveTo); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, r.body); return { status: 200, headers: r.headers, text: '' } }
-    return { status: r.status, headers: r.headers, text: r.body.toString('utf8') }
-  },
-  hashFile: async o => { const b = fs.readFileSync(at(o, 'path')); return { sha256: crypto.createHash('sha256').update(b).digest('hex'), size: b.length } },
-  openSignIn: async o => { fake.signIn = o.url },
-  secretGet: async o => ({ value: fake.secrets[o.name] }),
-  secretSet: async o => { if (o.value == null) delete fake.secrets[o.name]; else fake.secrets[o.name] = o.value },
-  addListener: () => ({ remove() {} }),
-}
-const App = { addListener: () => ({ remove() {} }), exitApp: () => {} }
+const { SR, App, fake, dropbox: fakeDbx } = fakePlugin({ FILES, CACHE, OUT, TMP })
 
 globalThis.window = globalThis
 globalThis.document = { documentElement: { classList: { add() {} } } }
