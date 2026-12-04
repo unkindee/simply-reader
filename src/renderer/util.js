@@ -3,7 +3,8 @@
 export const api = window.api
 // What this platform can do. Desktop has everything; Android (mobile/web/api.js) leaves out a
 // few desktop features, whose controls are hidden (see applyCapabilities).
-export const CAN = { folderImport: true, showInFolder: true, dragDrop: true, pageCapture: true, autoBackup: true, ...api.capabilities }
+// appUpdate: an update can be installed from the app (Android); desktop offers the release page
+export const CAN = { folderImport: true, showInFolder: true, dragDrop: true, pageCapture: true, autoBackup: true, appUpdate: false, ...api.capabilities }
 export const $ = s => document.querySelector(s)
 export const $$ = s => [...document.querySelectorAll(s)]
 export const el = (tag, props = {}, ...children) => {

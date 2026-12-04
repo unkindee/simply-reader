@@ -51,8 +51,21 @@
                 <data android:mimeType="application/pdf" />
             </intent-filter>
         </activity>
+
+        <!-- hands a downloaded update (cache/updates only) to Android's installer -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
     </application>
 
     <!-- dictionary, Wikipedia and book-details look-ups (fixed hosts, see Net.java) -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- the library's "Update" button opens Android's installer; Android asks the user once to allow it -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 </manifest>

@@ -754,7 +754,7 @@ const unavailable = what => () => Promise.reject(new Error(`${what} isn’t avai
 window.api = {
   platform: 'android',
   // what this platform can do; the window hides the rest (desktop has everything)
-  capabilities: { folderImport: false, showInFolder: false, dragDrop: false, pageCapture: true, autoBackup: false },
+  capabilities: { folderImport: false, showInFolder: false, dragDrop: false, pageCapture: true, autoBackup: false, appUpdate: true },
   chooseFiles,
   chooseFolder: async () => [],
   readBook,
@@ -810,6 +810,11 @@ window.api = {
   setFullscreen,
   getVersion: async () => (await info()).version ?? null, // versionName, from package.json at build time
   checkUpdate: async () => latestRelease(await fetchJSON(RELEASES_URL)),
+  // downloads that version's APK from GitHub, checks it and opens Android's installer (Updater.java)
+  installUpdate: async (version, onProgress) => {
+    const h = onProgress ? await SR.addListener('updateProgress', onProgress) : null
+    try { await SR.installUpdate({ version }) } finally { h?.remove() }
+  },
   capture,
   saveText: async (name, text) => {
     const safe = String(name).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').slice(0, 150)

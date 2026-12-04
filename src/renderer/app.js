@@ -4229,7 +4229,8 @@ function applyCapabilities() {
 
 // ---------------------------------------------------------------- new versions
 // Once a day, if allowed (the library menu): the latest release on GitHub. While it's newer than
-// this version, a line above the library offers its page; "Not now" hides that version.
+// this version, a line above the library offers its page; "Not now" hides that version. On
+// Android it offers "Update" instead: the app downloads the APK and opens Android's installer.
 let appVersion = null
 const UPDATE_EVERY = 24 * 3600e3
 const newerVersion = (a, b) => {
@@ -4249,7 +4250,9 @@ async function checkForUpdate(force) {
   }
   showUpdateNote()
 }
+let updating = null // the version being downloaded
 function showUpdateNote() {
+  if (updating) return
   let r = null
   try { r = JSON.parse(stored('updateLatest') ?? 'null') } catch {}
   const show = !!(G.checkUpdates && appVersion && r?.version && /^https:\/\/github\.com\//.test(r.url ?? '')
@@ -4257,13 +4260,42 @@ function showUpdateNote() {
   $('#update-note').hidden = !show
   if (!show) return
   $('#update-text').textContent = `Simply Reader ${r.version} is available.`
-  $('#update-link').href = r.url
+  const link = $('#update-link')
+  link.href = r.url
+  link.textContent = CAN.appUpdate ? 'Update' : 'Download'
+  link.dataset.version = r.version
+  link.hidden = $('#update-later').hidden = false
+}
+async function installUpdate(version) {
+  if (updating || !api.installUpdate) return
+  updating = version
+  const text = $('#update-text')
+  $('#update-link').hidden = $('#update-later').hidden = true
+  text.textContent = `Downloading Simply Reader ${version}…`
+  try {
+    await api.installUpdate(version, ({ done, total }) => {
+      if (total > 0) text.textContent = `Downloading Simply Reader ${version}… ${Math.min(99, Math.floor(done / total * 100))}%`
+    })
+    updating = null
+    showUpdateNote()
+    // Android's installer is on screen now; if it's cancelled, the button installs the same download
+    text.textContent = `Simply Reader ${version} is ready to install. Your library stays as it is.`
+    $('#update-link').textContent = 'Install'
+  } catch (e) {
+    updating = null
+    showUpdateNote()
+    toast(`Couldn’t update: ${String(e?.message ?? e).replace(/^Error: /, '')}`, 'error')
+  }
 }
 $('#update-later').onclick = () => {
   try { store('updateDismissed', JSON.parse(stored('updateLatest')).version) } catch {}
   showUpdateNote()
 }
-$('#update-link').addEventListener('click', () => setTimeout(showUpdateNote))
+$('#update-link').addEventListener('click', e => {
+  if (!CAN.appUpdate) return setTimeout(showUpdateNote)
+  e.preventDefault()
+  installUpdate(e.currentTarget.dataset.version)
+})
 $('#set-checkUpdates').addEventListener('change', e => { if (e.target.checked) store('updateDismissed', null); checkForUpdate(e.target.checked) })
 setInterval(() => checkForUpdate(), 6 * 3600e3)
 

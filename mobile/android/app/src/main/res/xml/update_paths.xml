@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only files Simply Reader shares with other apps: a downloaded update, with Android's
+     installer (Updater.java). -->
+<paths>
+    <cache-path name="updates" path="updates/" />
+</paths>

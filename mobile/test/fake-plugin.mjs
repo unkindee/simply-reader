@@ -15,7 +15,8 @@ const { writeZip, openZip } = require('../../src/zip.js')
 // { FILES, CACHE, OUT, TMP }: the app's files and cache folders, where saved documents go, and
 // the folder for the fake Dropbox. extra: more plugin methods (or replacements).
 export function fakePlugin({ FILES, CACHE, OUT, TMP }, extra = {}) {
-  const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null }
+  const fake = { picks: [], pickFile: null, failWrites: false, saved: [], secrets: {}, signIn: null, updates: [] }
+  const listeners = {}
   let dbx = null
   const fakeDbx = () => (dbx ??= fakeDropbox(path.join(TMP, 'dropbox')))
   const resolve = (root, rel) => {
@@ -79,7 +80,13 @@ export function fakePlugin({ FILES, CACHE, OUT, TMP }, extra = {}) {
     openSignIn: async o => { fake.signIn = o.url },
     secretGet: async o => ({ value: fake.secrets[o.name] }),
     secretSet: async o => { if (o.value == null) delete fake.secrets[o.name]; else fake.secrets[o.name] = o.value },
-    addListener: () => ({ remove() {} }),
+    addListener: (name, cb) => { (listeners[name] ??= new Set()).add(cb); return { remove() { listeners[name].delete(cb) } } },
+    // the update: progress, then "the installer is open"
+    installUpdate: async o => {
+      fake.updates.push(o.version)
+      for (const cb of listeners.updateProgress ?? []) cb({ done: 40, total: 100 })
+      await new Promise(r => setTimeout(r, 400))
+    },
   }
   const App = { addListener: () => ({ remove() {} }), exitApp: () => {} }
   Object.assign(SR, extra)

@@ -70,6 +70,7 @@ public class SimplyReaderPlugin extends Plugin {
     @Override
     public void load() {
         removeLeftovers();
+        work.execute(() -> Updater.removeOld(getContext()));
         Intent intent = getActivity().getIntent();
         // Started again from Recents (after Back, or after Android ended the app), the activity
         // gets the intent that first started it: an "Open with" book would be imported and
@@ -716,6 +717,36 @@ public class SimplyReaderPlugin extends Plugin {
                 call.resolve(r);
             } catch (Exception e) {
                 call.reject(e.getMessage(), e);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- app updates (see Updater)
+    private volatile boolean updating = false;
+
+    /** { version }: downloads that release's APK, checks it and opens Android's installer. Progress comes as "updateProgress" { done, total }. */
+    @PluginMethod
+    public void installUpdate(PluginCall call) {
+        if (updating) { call.reject("An update is already downloading"); return; }
+        updating = true;
+        work.execute(() -> {
+            try {
+                long[] last = { 0 };
+                File apk = Updater.fetch(getContext(), call.getString("version"), (done, total) -> {
+                    long now = System.currentTimeMillis();
+                    if (now - last[0] < 250 && done != total) return;
+                    last[0] = now;
+                    JSObject p = new JSObject();
+                    p.put("done", done);
+                    p.put("total", total);
+                    notifyListeners("updateProgress", p);
+                });
+                Updater.install(getContext(), apk);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject(e.getMessage() == null ? "The update couldn’t be downloaded" : e.getMessage(), e);
+            } finally {
+                updating = false;
             }
         });
     }

@@ -182,7 +182,7 @@ async function checkSize(size, first) {
   })
   await layout('library with a book in progress', '.rail, .lib-bar, #continue .go')
   await shot(win, `${size.name}-library-continue`)
-  if (first) await step('a newer version is offered, and “Not now” hides it', async () => {
+  if (first) await step('a newer version is offered and installs from the app; “Not now” hides it', async () => {
     // as if the daily check had just found one (the fake network has none)
     await js(win, `localStorage.setItem('updateCheckedAt', String(Date.now())); localStorage.removeItem('updateDismissed')
       localStorage.setItem('updateLatest', JSON.stringify({ version: '99.0.0', url: 'https://github.com/unkindee/simply-reader/releases/tag/v99.0.0' }))`)
@@ -191,6 +191,12 @@ async function checkSize(size, first) {
     await shot(win, `${size.name}-update`)
     const problems = await js(win, `const BARS = '#update-note';` + LAYOUT)
     if (problems.length) throw new Error(problems.join('; '))
+    // Android offers to install it: the download shows its progress, then the installer opens
+    if (await js(win, `return document.querySelector('#update-link').textContent`) !== 'Update') throw new Error('no Update button')
+    await js(win, `document.querySelector('#update-link').click()`)
+    if (!await until(win, `/Downloading Simply Reader 99\.0\.0… 40%/.test(document.querySelector('#update-text').textContent)`, 3000)) throw new Error('no download progress')
+    if (!await until(win, `document.querySelector('#update-link').textContent === 'Install' && !document.querySelector('#update-link').hidden`, 3000)) throw new Error('no Install after the download')
+    if (JSON.stringify((await win.webContents.executeJavaScript('window.__fake')).updates) !== '["99.0.0"]') throw new Error('the plugin wasn’t asked for 99.0.0')
     await js(win, `document.querySelector('#update-later').click()`)
     if (!await until(win, `document.querySelector('#update-note').hidden`)) throw new Error('still shown')
   })
