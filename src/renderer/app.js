@@ -4264,6 +4264,7 @@ function showUpdateNote() {
   link.href = r.url
   link.textContent = CAN.appUpdate ? 'Update' : 'Download'
   link.dataset.version = r.version
+  delete link.dataset.restart
   link.hidden = $('#update-later').hidden = false
 }
 async function installUpdate(version) {
@@ -4278,15 +4279,24 @@ async function installUpdate(version) {
     })
     updating = null
     showUpdateNote()
-    // Android's installer is on screen now; if it's cancelled, the button installs the same download
-    text.textContent = `Simply Reader ${version} is ready to install. Your library stays as it is.`
-    $('#update-link').textContent = 'Install'
+    // Android's installer is on screen now; if it's cancelled, the button installs the same
+    // download. Windows waits for the user to close the app for the install.
+    const link = $('#update-link')
+    if (api.restartToUpdate) {
+      text.textContent = `Simply Reader ${version} is downloaded. Restart to update; your library stays as it is.`
+      link.textContent = 'Restart now'
+      link.dataset.restart = '1'
+    } else {
+      text.textContent = `Simply Reader ${version} is ready to install. Your library stays as it is.`
+      link.textContent = 'Install'
+    }
   } catch (e) {
     updating = null
     showUpdateNote()
-    toast(`Couldn’t update: ${String(e?.message ?? e).replace(/^Error: /, '')}`, 'error')
+    toast(`Couldn’t update: ${errorText(e)}`, 'error')
   }
 }
+const errorText = e => String(e?.message ?? e).replace(/^Error invoking remote method '[^']+': /, '').replace(/^Error: /, '')
 $('#update-later').onclick = () => {
   try { store('updateDismissed', JSON.parse(stored('updateLatest')).version) } catch {}
   showUpdateNote()
@@ -4294,7 +4304,15 @@ $('#update-later').onclick = () => {
 $('#update-link').addEventListener('click', e => {
   if (!CAN.appUpdate) return setTimeout(showUpdateNote)
   e.preventDefault()
-  installUpdate(e.currentTarget.dataset.version)
+  const link = e.currentTarget
+  if (!link.dataset.restart) return installUpdate(link.dataset.version)
+  link.hidden = $('#update-later').hidden = true
+  $('#update-text').textContent = 'Closing Simply Reader to update it…'
+  api.restartToUpdate().catch(err => {
+    toast(`Couldn’t update: ${errorText(err)}`, 'error', 6000)
+    link.hidden = $('#update-later').hidden = false
+    $('#update-text').textContent = `Simply Reader ${link.dataset.version} is ready.`
+  })
 })
 $('#set-checkUpdates').addEventListener('change', e => { if (e.target.checked) store('updateDismissed', null); checkForUpdate(e.target.checked) })
 setInterval(() => checkForUpdate(), 6 * 3600e3)

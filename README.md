@@ -53,7 +53,7 @@ Download from the **[Releases page](https://github.com/unkindee/simply-reader/re
 | `SimplyReader-Setup-<version>.exe` | Installs the app, adds a Start-menu entry, and registers it as the "Open with" app for e-book files. You can choose the install folder. Installing a newer version over an older one keeps your library. |
 | `SimplyReader-Portable-<version>.exe` | Runs without installing. The first start of each version unpacks the app into `%LOCALAPPDATA%\Simply Reader Portable` (a few seconds); later starts are immediate, and older versions' copies are removed. Your library is still kept in `%APPDATA%\Simply Reader`. |
 
-The app isn't code-signed yet, so Windows SmartScreen may warn the first time you run it: click **More info → Run anyway**. When you build from source, the same files appear in `dist/` (the installer is named `Simply Reader Setup <version>.exe` there).
+The app isn't code-signed yet, so Windows SmartScreen may warn the first time you run it: click **More info → Run anyway**. After that, new versions install from the app: when one is out, the library offers **Update**, downloads it from GitHub and checks it, then **Restart now** closes the app, updates it and opens it again (the installed app is updated in its folder; the portable `.exe` is replaced by the new one beside it and the old one goes to the Recycle Bin). When you build from source, the same files appear in `dist/` (the installer is named `Simply Reader Setup <version>.exe` there).
 
 ### Linux
 
@@ -258,7 +258,7 @@ Simply Reader works offline. The window that shows your books has no network acc
 - **Look up** sends the selected word to Wiktionary and Wikipedia.
 - **Edit details → Find online** sends the title and author to Apple Books and Open Library.
 - **Sync**, once you connect it, sends your books and library to your own Dropbox (its app folder only).
-- **New versions:** once a day the app asks GitHub which version is the latest, and says so above the library when there's a newer one. On Android, **Update** downloads it from GitHub and opens Android's installer. Nothing about you or your books is sent. Turn it off with **Tell me when there’s a new version** in the menu at the bottom of the side rail.
+- **New versions:** once a day the app asks GitHub which version is the latest, and says so above the library when there's a newer one. On Windows and Android, **Update** downloads it from GitHub and installs it when you say so (Linux opens the download page). Nothing about you or your books is sent. Turn it off with **Tell me when there’s a new version** in the menu at the bottom of the side rail.
 
 ## Run from source
 

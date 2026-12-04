@@ -329,6 +329,8 @@ const createWindow = async () => {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      // the preload reads it into api.capabilities: the update note's button installs
+      additionalArguments: UPDATE_KIND ? ['--sr-app-update'] : [],
     },
   })
   Menu.setApplicationMenu(null)
@@ -441,6 +443,7 @@ if (!app.requestSingleInstanceLock()) {
     loadLibrary() // start reading now; IPC handlers await the same promise
     await createWindow()
     startSync().catch(e => console.error('sync', e))
+    removeOldUpdates()
     // weekly automatic backup (if turned on): shortly after start, then every few hours
     setTimeout(() => autoBackupIfDue().catch(e => console.error(e)), 60e3)
     setInterval(() => autoBackupIfDue().catch(e => console.error(e)), 6 * 3600e3)
@@ -1186,6 +1189,204 @@ ipcMain.handle('app-version', () => app.getVersion())
 // the newest published version (the window offers it if it's newer than this one)
 // (not in test runs, which must not depend on what's published)
 ipcMain.handle('check-update', async () => !app.isPackaged && process.env.SIMPLY_READER_TEST_SCRIPT ? null : latestRelease(await fetchJSON(RELEASES_URL)))
+
+// ---------- updating from the app (Windows) ----------
+// The update note's Update button downloads the release's installer (an installed copy) or its
+// portable exe (a portable copy) from GitHub, checks it against the release's SHA256SUMS.txt and,
+// once the user says so, closes the app and hands over: the installer runs (its update mode keeps
+// the install folder and the library) or the new portable exe takes the old one's place, and the
+// app opens again. Linux packages and development runs offer the release page instead.
+const RELEASE_FILES = 'https://github.com/unkindee/simply-reader/releases/download/v'
+const DOWNLOAD_HOSTS = /^(github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)$/
+const UPDATES_DIR = path.join(DATA_DIR, 'updates')
+// Our portable launcher (scripts/portable.js) sets this for the app it starts from its folder in
+// %LOCALAPPDATA%; anything else that sets it (another portable app starting this one) doesn't count.
+const PORTABLE_EXE = process.env.PORTABLE_EXECUTABLE_FILE && process.env.LOCALAPPDATA
+  && path.relative(path.join(process.env.LOCALAPPDATA, 'Simply Reader Portable'), process.execPath).split(path.sep).length === 2
+  ? path.resolve(process.env.PORTABLE_EXECUTABLE_FILE) : null
+const UPDATE_KIND = !app.isPackaged || process.platform !== 'win32' ? null
+  : PORTABLE_EXE ? 'portable'
+  : require('node:fs').existsSync(path.join(path.dirname(process.execPath), `Uninstall ${app.getName()}.exe`)) ? 'installer'
+  : null
+const updateAsset = version => UPDATE_KIND === 'portable' ? `SimplyReader-Portable-${version}.exe` : `SimplyReader-Setup-${version}.exe`
+const PORTABLE_NAME = /^SimplyReader-Portable-\d+\.\d+\.\d+\.exe$/i
+
+// A file of a GitHub release: into dest (or returned, without dest), at most max bytes, across
+// redirects that stay on GitHub's hosts. 30 s without a byte or 10 minutes in all end it.
+function fetchRelease(url, { dest, max, onProgress }) {
+  const allowed = (u, first) => u.protocol === 'https:' && !u.port && (first ? u.hostname === 'github.com' : DOWNLOAD_HOSTS.test(u.hostname))
+  return new Promise((resolve, reject) => {
+    const start = new URL(url)
+    if (!allowed(start, true)) return reject(new Error('Host not allowed'))
+    const req = net.request({ url: start.href, redirect: 'manual' })
+    req.setHeader('User-Agent', LOOKUP_UA)
+    let done = false, out = null, stall = null
+    const finish = (e, value) => {
+      if (done) return
+      done = true
+      clearTimeout(stall); clearTimeout(overall)
+      if (!e) return resolve(value)
+      req.abort()
+      if (out) out.destroy()
+      reject(e)
+    }
+    const overall = setTimeout(() => finish(new Error('The download took too long')), 10 * 60e3)
+    const waitForData = () => { clearTimeout(stall); stall = setTimeout(() => finish(new Error('The download stopped')), 30e3) }
+    waitForData()
+    let hops = 0
+    req.on('redirect', (_status, _method, to) => {
+      let next
+      try { next = new URL(to) } catch { return finish(new Error('Redirect to a bad address')) }
+      if (++hops > 5) return finish(new Error('Too many redirects'))
+      if (!allowed(next, false)) return finish(new Error('Redirect to a host that isn’t allowed'))
+      req.followRedirect()
+    })
+    req.on('response', res => {
+      if (res.statusCode === 404) return finish(new Error('That version isn’t on GitHub'))
+      if (res.statusCode < 200 || res.statusCode >= 300) return finish(new Error(`GitHub answered ${res.statusCode}`))
+      const total = Number([].concat(res.headers['content-length'] ?? [])[0]) || 0
+      if (total > max) return finish(new Error('The download is too large'))
+      const chunks = []
+      let got = 0
+      if (dest) {
+        out = require('node:fs').createWriteStream(dest)
+        out.on('error', finish)
+        out.on('drain', () => res.resume())
+      }
+      res.on('data', chunk => {
+        if (done) return
+        waitForData()
+        got += chunk.length
+        if (got > max) return finish(new Error('The download is too large'))
+        if (!out) return chunks.push(chunk)
+        if (!out.write(chunk)) res.pause()
+        onProgress?.(got, total)
+      })
+      res.on('end', () => {
+        if (done) return
+        if (!out) return finish(null, Buffer.concat(chunks))
+        clearTimeout(stall)
+        out.on('close', () => finish(null))
+        out.end()
+      })
+      res.on('error', finish)
+    })
+    req.on('error', finish)
+    req.end()
+  })
+}
+
+let updateBusy = false, readyUpdate = null
+ipcMain.handle('install-update', async (e, version) => {
+  if (!UPDATE_KIND) throw new Error('This copy can’t update itself')
+  if (!/^\d{1,4}\.\d{1,4}\.\d{1,4}$/.test(String(version))) throw new Error('Not a version number')
+  if (updateBusy) throw new Error('An update is already downloading')
+  updateBusy = true
+  try {
+    const name = updateAsset(version)
+    const sums = (await fetchRelease(`${RELEASE_FILES}${version}/SHA256SUMS.txt`, { max: 64 * 1024 })).toString('utf8')
+    const line = sums.split('\n').map(l => l.trim().match(/^([0-9a-f]{64}) [ *](.+)$/)).find(m => m?.[2] === name)
+    if (!line) throw new Error('This release has no Windows app')
+    await fs.mkdir(UPDATES_DIR, { recursive: true })
+    const file = path.join(UPDATES_DIR, name)
+    // a copy downloaded before (the restart was put off) is used again
+    if (await sha256File(file).catch(() => null) !== line[1]) {
+      const part = file + '.part'
+      let sent = 0
+      await fetchRelease(`${RELEASE_FILES}${version}/${name}`, {
+        dest: part, max: 600 * 1024 * 1024,
+        onProgress: (done, total) => {
+          if (Date.now() - sent < 250 || e.sender.isDestroyed()) return
+          sent = Date.now()
+          e.sender.send('update-progress', { done, total })
+        },
+      })
+      const fh = await fs.open(part, 'r+') // on disk before it's checked and run
+      await fh.sync().finally(() => fh.close())
+      if (await sha256File(part) !== line[1]) {
+        await fs.rm(part, { force: true })
+        throw new Error('The download was damaged. Try again.')
+      }
+      await files.rename(part, file)
+    }
+    readyUpdate = { version, file }
+    return true
+  } finally {
+    updateBusy = false
+  }
+})
+
+// The hand-over (written to updates/update.ps1; everything it uses comes in environment variables).
+// A failure is written to updates/update.log: the window is gone by then.
+const HAND_OVER = `$ErrorActionPreference = 'Stop'
+try {
+  try { Wait-Process -Id ([int]$env:SR_WAIT) -Timeout 60 } catch {}
+  if ($env:SR_INSTALLER) {
+    $p = Start-Process -FilePath $env:SR_INSTALLER -ArgumentList '/S','--updated' -Wait -PassThru
+    if ($p.ExitCode) { "$(Get-Date -Format s) the installer ended with $($p.ExitCode)" | Out-File -Append -Encoding utf8 $env:SR_LOG }
+  }
+  # quoted, with a trailing backslash doubled so it doesn't escape the quote
+  $a = $env:SR_ARGS -split [char]10 | ForEach-Object { '"' + ($_ -replace '(\\\\+)$', '$1$1') + '"' }
+  Start-Process -FilePath $env:SR_RUN -ArgumentList $a
+} catch { "$(Get-Date -Format s) $_" | Out-File -Append -Encoding utf8 $env:SR_LOG }
+`
+
+// Closes the app and hands over to the download. A small PowerShell script waits until this
+// process has ended (the library saved, the single-instance lock released), runs the installer
+// silently in its update mode (Windows asks first if the app was installed for all users), then
+// starts the app again with this run's options (--user-data-dir and the like) and --updated.
+ipcMain.handle('restart-to-update', async () => {
+  if (!readyUpdate || !UPDATE_KIND) throw new Error('There’s no update to install')
+  let run = process.execPath, installer = ''
+  if (UPDATE_KIND === 'portable') {
+    // beside the old one, named for its version; the old one goes to the Recycle Bin. A launcher
+    // the user renamed is replaced under its own name.
+    const keepName = !PORTABLE_NAME.test(path.basename(PORTABLE_EXE))
+    run = keepName ? PORTABLE_EXE : path.join(path.dirname(PORTABLE_EXE), path.basename(readyUpdate.file))
+    try {
+      await fs.copyFile(readyUpdate.file, run + '.part')
+      await files.rename(run + '.part', run)
+    } catch (err) {
+      await fs.rm(run + '.part', { force: true }).catch(() => {})
+      throw new Error(`Couldn’t put the new version in ${path.dirname(run)} (${err.code ?? err.message})`)
+    }
+    if (path.resolve(run).toLowerCase() !== PORTABLE_EXE.toLowerCase())
+      await shell.trashItem(PORTABLE_EXE).catch(err => console.error('update: the old version stays', err))
+  } else installer = readyUpdate.file
+  const args = [...new Set([...process.argv.slice(1).filter(a => /^--[a-z]/i.test(a) && !/[\r\n"]/.test(a)), '--updated'])]
+  const script = path.join(UPDATES_DIR, 'update.ps1')
+  await fs.writeFile(script, '\ufeff' + HAND_OVER) // with a BOM: Windows PowerShell reads UTF-8 only with one
+  const { spawn } = require('node:child_process')
+  const env = {
+    ...process.env, SR_WAIT: String(process.pid), SR_INSTALLER: installer, SR_RUN: run, SR_ARGS: args.join('\n'), // one per line
+    SR_LOG: path.join(UPDATES_DIR, 'update.log'), SR_SCRIPT: script,
+    SR_PS: path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
+  }
+  delete env.PORTABLE_EXECUTABLE_FILE; delete env.PORTABLE_EXECUTABLE_DIR
+  // It must outlive the app: a child that isn't detached is ended with it (Node keeps those in a
+  // job object), and PowerShell started detached has no console and quits at once. So a detached
+  // cmd starts it with a console of its own (minimized, then hidden). The paths are expanded by
+  // cmd from the environment, so no file name is ever parsed as part of the command.
+  spawn(process.env.ComSpec || 'cmd.exe', ['/d /c start "" /min "%SR_PS%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "%SR_SCRIPT%"'],
+    { detached: true, stdio: 'ignore', windowsHide: true, windowsVerbatimArguments: true, env }).unref()
+  readyUpdate = null
+  setTimeout(() => app.quit(), 100) // after this answer reaches the window
+  return true
+})
+
+// At start: downloads of this version or older are done with, and so are cut-short ones
+async function removeOldUpdates() {
+  const newer = v => {
+    const a = v.split('.').map(Number), b = app.getVersion().split('.').map(Number)
+    for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] > b[i]
+    return false
+  }
+  for (const name of await fs.readdir(UPDATES_DIR).catch(() => [])) {
+    const m = name.match(/^SimplyReader-(?:Setup|Portable)-(\d+\.\d+\.\d+)\.exe$/)
+    if (name === 'update.log') continue // what went wrong last time, if anything
+    if (!m || !newer(m[1])) await fs.rm(path.join(UPDATES_DIR, name), { force: true, recursive: true }).catch(() => {})
+  }
+}
 
 ipcMain.handle('set-fullscreen', (_e, on) => {
   const next = typeof on === 'boolean' ? on : !win.isFullScreen()

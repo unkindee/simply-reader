@@ -47,6 +47,14 @@ contextBridge.exposeInMainWorld('api', {
   setFullscreen: on => ipcRenderer.invoke('set-fullscreen', on),
   getVersion: () => ipcRenderer.invoke('app-version'),
   checkUpdate: () => ipcRenderer.invoke('check-update'),
+  // Windows: installed and portable copies update from the app (see 'install-update' in main)
+  capabilities: { appUpdate: process.argv.includes('--sr-app-update') },
+  installUpdate: async (version, onProgress) => {
+    const h = (_e, p) => onProgress?.(p)
+    ipcRenderer.on('update-progress', h)
+    try { return await ipcRenderer.invoke('install-update', version) } finally { ipcRenderer.removeListener('update-progress', h) }
+  },
+  restartToUpdate: () => ipcRenderer.invoke('restart-to-update'),
   capture: rect => ipcRenderer.invoke('capture', rect),
   saveText: (name, text) => ipcRenderer.invoke('save-text', name, text),
   // sync between devices through Dropbox (src/shared/sync.mjs)
