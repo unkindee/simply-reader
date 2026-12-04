@@ -126,6 +126,8 @@ jobs:
       # signature, so an install signed with the old key takes the update. The debug APK is signed
       # the same way, so the two still install over each other. The lineage was made once (1.1.4,
       # with the old key, which the user keeps) and is in the repository: certificates, no keys.
+      # Only the v3 signature: v1 and v2 would have to be made with the oldest key of the lineage,
+      # and Android 9 and later read v3 alone.
       - name: Sign with the release key and its lineage
         if: env.SR_KEYSTORE != ''
         env:
@@ -138,7 +140,7 @@ jobs:
           if [ ! -f "$LINEAGE" ]; then echo "::error::$LINEAGE is missing"; exit 1; fi
           "$BT/apksigner" lineage --in "$LINEAGE" --print-certs
           for apk in android/app/build/outputs/apk/debug/app-debug.apk android/app/build/outputs/apk/release/app-release.apk; do
-            "$BT/apksigner" sign --ks "$SR_KEYSTORE" --ks-pass env:SR_KEYSTORE_PASSWORD --ks-key-alias "$SR_KEY_ALIAS" --key-pass env:SR_KEY_PASSWORD               --lineage "$LINEAGE" --rotation-min-sdk-version 28 --v1-signing-enabled false "$apk"
+            "$BT/apksigner" sign --ks "$SR_KEYSTORE" --ks-pass env:SR_KEYSTORE_PASSWORD --ks-key-alias "$SR_KEY_ALIAS" --key-pass env:SR_KEY_PASSWORD               --lineage "$LINEAGE" --rotation-min-sdk-version 28 --v1-signing-enabled false --v2-signing-enabled false "$apk"
             "$BT/apksigner" verify --verbose --print-certs "$apk" > verify.txt
             grep -E "^Verified using|^Signer #1 certificate SHA-256|Number of signers" verify.txt
             # without the v3 signature an install signed with the old key would refuse the update
