@@ -241,7 +241,7 @@ function showShelfTip(b, s) {
   tip.querySelector('.t-author').textContent = b.author || b.format || ''
   const f = b.fraction ?? 0
   tip.querySelector('.t-progress').textContent = b.missing ? 'File not found'
-    : !b.lastOpened ? 'Not started' : f >= FINISHED ? 'Finished' : `${pct.format(f)} read${b.chapter ? ' · ' + b.chapter : ''}`
+    : f >= FINISHED ? 'Finished' : !b.lastOpened ? 'Not started' : `${pct.format(f)} read${b.chapter ? ' · ' + b.chapter : ''}`
   tip.hidden = false
   const r = s.getBoundingClientRect()
   const { width, height } = tip.getBoundingClientRect()

@@ -681,7 +681,7 @@ function renderList(books) {
     el('span', { text: 'Progress' }), el('span', { class: 'bl-c-date', text: 'Last read' }), el('span')))
   for (const [i, b] of books.entries()) {
     const f = b.fraction ?? 0
-    const status = b.missing ? 'File missing' : !b.lastOpened ? 'New' : f >= FINISHED ? 'Finished' : pct.format(f)
+    const status = b.missing ? 'File missing' : f >= FINISHED ? 'Finished' : !b.lastOpened ? 'New' : pct.format(f)
     const readMs = statsCache.books?.[b.id] ?? 0
     const sub = [b.author, b.format, readMs >= 60000 ? `${fmtDuration(readMs)} read` : null].filter(Boolean).join(' · ')
     const more = el('button', { class: 'icon-btn bl-more', title: 'More', 'aria-label': 'More options' }, icon('i-dots'))
@@ -811,10 +811,16 @@ function showCardMenu(b, rect) {
   menuBook = b
   menuOpener = document.activeElement
   const m = $('#card-menu')
+  // A book at the end that has no finish date (the end was reached by a jump: End, the slider,
+  // the contents) shows as finished but doesn't count for the year's goal: it can still be marked
+  m.querySelector('[data-cm="finish"]').hidden = !!b.finishedAt && (b.fraction ?? 0) >= FINISHED
   m.hidden = false
   const { width, height } = m.getBoundingClientRect()
-  m.style.left = Math.min(rect.left, innerWidth - width - 8) + 'px'
-  m.style.top = (rect.bottom + height + 8 > innerHeight ? rect.top - height - 4 : rect.bottom + 4) + 'px'
+  // below the book, or above it when there's no room; always inside the window (a short one, a
+  // phone held sideways: the menu scrolls, see styles.css)
+  const top = rect.bottom + height + 8 > innerHeight ? rect.top - height - 4 : rect.bottom + 4
+  m.style.left = Math.max(8, Math.min(rect.left, innerWidth - width - 8)) + 'px'
+  m.style.top = Math.max(8, Math.min(top, innerHeight - height - 8)) + 'px'
   menuAnchor = m.getBoundingClientRect() // where follow-up pop-ups (Collections) open
   menuItems()[0]?.focus() // keyboard users land in the menu (it sits at the end of the page)
 }
@@ -841,10 +847,13 @@ $('#card-menu').addEventListener('click', async e => {
   else if (action === 'edit') openEditDialog(b)
   else if (action === 'collections') openCollections(b, menuAnchor)
   else if (action === 'folder') api.showInFolder(b.path).catch(() => toast('File not found', 'error'))
+  else if (action === 'finish') markFinished(b)
   else if (action === 'reset') {
+    dropPendingPosition(b.path)
     try { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }) }
     catch (e) { console.error(e); toast('Couldn’t mark it as unread', 'error') }
-    refreshLibrary()
+    await refreshLibrary()
+    refreshInfoSheet(b.id)
   }
   else if (action === 'remove') {
     if (!confirm(`Remove “${b.title}” from the library${syncOn() ? ' on all your devices' : ''}?
@@ -855,6 +864,35 @@ Its saved copy, reading position, bookmarks and highlights will be deleted.`)) r
     refreshLibrary(); toast(`Removed “${b.title}”`)
   }
 })
+
+// Mark as finished: read elsewhere, or put down near the end. It counts for the year's goal from
+// today, unless it has a finish date already (a page turn to the end keeps the first one too).
+// The place in the book stays: opening it goes back there, and turning a page there makes it a
+// book being read again (onRelocate), on every device.
+async function markFinished(b) {
+  // it goes to the other devices as the book's latest position, so the place sent with it is the
+  // newest one there is (a sync first, as opening a book does), not an older one from here
+  if (syncOn()) await api.sync.now(2000).catch(() => {})
+  const lib = await api.library.get().catch(() => null)
+  const e = lib ? lib.books?.[b.id] : libCache[b.id]
+  if (!e) return refreshLibrary() // removed meanwhile (on another device)
+  dropPendingPosition(e.path)
+  try { await api.library.upsert(e.path, { fraction: 1, finishedAt: e.finishedAt ?? Date.now(), posAt: true }) }
+  catch (err) { console.error(err); toast('Couldn’t mark it as finished', 'error') }
+  await refreshLibrary()
+  refreshInfoSheet(e.id)
+}
+// A position save for this book still waiting (one that failed) is older than a change made from
+// the book's menu: it's dropped, so it can't write over it later
+function dropPendingPosition(path) {
+  if (pendingPos?.path === path) pendingPos = null
+  stamp('pos', path)
+}
+// the docked info sheet showing this book follows a change made from its menu
+function refreshInfoSheet(id) {
+  const b = libCache[id]
+  if (b && infoBook?.id === id && $('#info-dialog').open && b.info?.v === INFO_V) { infoBook = b; renderBookInfo(b, b.info) }
+}
 
 // ----- book info: description, publisher, year, length, time spent, highlights
 // Details read from the file (and the word count) are kept in the entry's `info`.
@@ -1284,7 +1322,8 @@ try { libFilter = localStorage.getItem('libFilter') || 'all' } catch {}
 const SMART_FILTERS = {
   all: { name: 'All books', test: () => true },
   reading: { name: 'Reading', test: b => inProgress(b) },
-  unread: { name: 'Not started', test: b => !b.lastOpened || (b.fraction ?? 0) === 0 },
+  // a book marked finished without being opened here is finished, not unstarted
+  unread: { name: 'Not started', test: b => !b.lastOpened ? (b.fraction ?? 0) < FINISHED : (b.fraction ?? 0) === 0 },
   finished: { name: 'Finished', test: b => (b.fraction ?? 0) >= FINISHED },
 }
 const collectionsOf = b => Array.isArray(b.collections) ? b.collections : []
@@ -2151,7 +2190,10 @@ async function onSyncEvent(ev) {
     // books that came from another device, or a cover turned off there: their own covers are made here
     if (Object.values(libCache).some(b => !b.missing && !b.customCover && b.coverRes !== COVER_RES)) setTimeout(upgradeCovers, 3000)
     const moved = current && ev.moved?.find(m => m.id === current.id)
-    if (moved) {
+    // finished there (read to the end, or marked finished, which keeps an older place): nothing to
+    // go to, and the place sent may be behind this one
+    if (moved?.fraction >= FINISHED) toast(`Finished on ${moved.device || 'another device'}`, '', 6000)
+    else if (moved) {
       const where = [moved.chapter, pct.format(moved.fraction ?? 0)].filter(Boolean).join(', ')
       toast(`Read further on ${moved.device || 'another device'}: ${where}`, '', 12000, { label: 'Go there', run: () => {
         const cfi = libCache[current?.id]?.cfi
@@ -2514,7 +2556,13 @@ function onRelocate(e) {
   setCurrentTOC(tocItem?.href)
   updateBookmarkButton()
   if ($('#sel-pop').dataset.mode !== 'new') hideSelPop()
-  if (current) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), excerpt: excerptAt(d), ...(userMove ? { posAt: true } : {}) })
+  // A finished book that's only opened (or laid out again) stays finished: a book marked finished
+  // opens at the place it was put down, and another layout may show the end a page earlier. Only
+  // a move the reader makes saves a place before the end, and that one is synced; an unsynced
+  // one would leave this device's book being read while the others still show it finished.
+  const keepFinished = !userMove && (libCache[current?.id]?.fraction ?? 0) >= FINISHED && fraction < FINISHED
+  // while a section is laid out, foliate may report its start with no fraction (NaN): not a place
+  if (current && Number.isFinite(fraction) && !keepFinished) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), excerpt: excerptAt(d), ...(userMove ? { posAt: true } : {}) })
 }
 
 // the first words of the page you're on, shown in the library ("You stopped in…"); kept with
@@ -3491,7 +3539,12 @@ $('#sel-pop').addEventListener('click', async e => {
   if (btn.dataset.color) {
     lastHighlightColor = btn.dataset.color
     if (st.mode === 'new') {
-      await addHighlight(makeHighlight(st, btn.dataset.color))
+      // words highlighted already (a double-click on a highlighted word selects it again): that
+      // highlight changes colour, rather than a second one being added over it
+      locateSelection(st)
+      const same = annotations.find(a => a.value === st.value)
+      if (same) { same.color = btn.dataset.color; await paintHighlight(same) }
+      else await addHighlight(makeHighlight(st, btn.dataset.color))
       st.doc.getSelection()?.removeAllRanges()
     } else {
       st.annotation.color = btn.dataset.color
@@ -3658,8 +3711,9 @@ function renderHighlights() {
 let noteEdit = null // { st, annotation?, value?, color, original }
 function openNoteEditor(st) {
   const ed = $('#note-editor')
-  const a = st.annotation
   if (st.mode === 'new') locateSelection(st)
+  // a note on words highlighted already edits that highlight's note
+  const a = st.annotation ?? (st.mode === 'new' ? annotations.find(x => x.value === st.value) : undefined)
   noteEdit = { st, annotation: a, color: a?.color ?? lastHighlightColor, original: a?.note ?? '' }
   ed.querySelector('.ne-quote').textContent = (st.text ?? '').replace(/\s+/g, ' ').trim()
   ed.querySelector('.ne-title').textContent = a?.note ? 'Edit note' : 'Add note'
@@ -3703,6 +3757,7 @@ async function closeNoteEditor(save) {
   // data is saved before the (async) redraw, so closing the book right after cannot lose it
   try {
     if (annotation) {
+      if (st.mode === 'new') st.doc?.getSelection()?.removeAllRanges() // its words, selected again
       const changed = text !== original || color !== annotation.color
       if (!changed) return
       if (text.trim()) { annotation.note = text; annotation.noteUpdated = Date.now() }

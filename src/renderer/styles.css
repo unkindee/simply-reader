@@ -611,6 +611,7 @@ body.fxl.is-pdf #settings .pdf-only { display: flex; }
 .danger { color: var(--ribbon); }
 
 .popover.menu { padding: 6px; min-width: 190px; }
+#card-menu { max-height: calc(100vh - 16px); overflow-y: auto; } /* a short window: it scrolls instead of leaving it */
 .popover.menu > button { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; border: 0; background: none; padding: 8px 12px; border-radius: 6px; font-size: 14px; }
 .popover.menu > button .ic { width: 17px; height: 17px; color: var(--muted); }
 .popover.menu > button:hover { background: var(--surface-2); }

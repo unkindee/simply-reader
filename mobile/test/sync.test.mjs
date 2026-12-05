@@ -397,3 +397,44 @@ test('a damaged book file in Dropbox is not added', async () => {
   assert.ok(other.byTitle('Alpha'), 'the others arrived')
   assert.equal(other.engine.status().error, null)
 })
+
+test('a book that couldn’t be sent doesn’t hold back positions; it goes at the next sync', async () => {
+  await tab.sync(); await pc.sync()
+  // a slow connection: every book upload times out, everything else goes through
+  const handle = dropbox.handle
+  dropbox.handle = req => /files\/upload/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/books/')
+    ? Promise.reject(new Error('Dropbox took too long to answer')) : handle(req)
+  try {
+    tab.addBook('Lambda.epub', 'lambda contents')
+    tab.read(tab.byTitle('Alpha').id, 0.66)
+    tick(); await tab.engine.now()
+    assert.match(tab.engine.status().error ?? '', /too long/, 'the failure is still reported')
+  } finally { dropbox.handle = handle }
+  await pc.sync()
+  assert.equal(pc.byTitle('Alpha').fraction, 0.66, 'the position arrived anyway')
+  assert.equal(pc.byTitle('Lambda'), undefined, 'the book waits until it’s in the folder')
+  await tab.sync(); await pc.sync()
+  assert.equal(fs.readFileSync(pc.byTitle('Lambda').path, 'utf8'), 'lambda contents', 'sent at the next sync')
+})
+
+test('a book marked finished where it was never opened keeps the place another device has', async () => {
+  const pm = pc.addBook('Mu.epub', 'mu contents')
+  await pc.sync(); await tab.sync()
+  tab.read(tab.byTitle('Mu').id, 0.4) // read on the tablet, not synced yet
+  const place = tab.byTitle('Mu').cfi
+  tick()
+  const at = clock
+  pc.upsert(pm.id, { fraction: 1, finishedAt: at, posAt: true }) // Mark as finished on the PC
+  await pc.sync(); await tab.sync()
+  let tm = tab.byTitle('Mu')
+  assert.equal(tm.fraction, 1, 'finished there too')
+  assert.equal(tm.finishedAt, at)
+  assert.equal(tm.cfi, place, 'the tablet’s place stays')
+  tick()
+  pc.upsert(pm.id, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }) // Mark as unread
+  await pc.sync(); await tab.sync()
+  tm = tab.byTitle('Mu')
+  assert.equal(tm.cfi, null, 'a reset still clears it')
+  assert.equal(tm.fraction, 0)
+  assert.equal(tm.finishedAt, undefined)
+})

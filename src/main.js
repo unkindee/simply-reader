@@ -1501,7 +1501,9 @@ async function dropboxHttp({ url, headers = {}, body, bodyFile, saveTo, timeout 
     return { status: r.status, headers: r.headers, text: r.body.toString('utf8') }
   }
   const ctl = new AbortController()
-  let timer = setTimeout(() => ctl.abort(), timeout)
+  // An upload also gets time for its size: a book goes up in 8 MB pieces, which a slow
+  // connection needs minutes for (16 KB/s allowed; Android counts only the time between pieces)
+  let timer = setTimeout(() => ctl.abort(), timeout + (data?.length ?? 0) / 16)
   const alive = () => { clearTimeout(timer); timer = setTimeout(() => ctl.abort(), Math.max(timeout, 60000)) }
   try {
     const res = await net.fetch(u.href, { method: 'POST', headers: { ...headers, 'User-Agent': DROPBOX_UA }, body: data, redirect: 'error', signal: ctl.signal })

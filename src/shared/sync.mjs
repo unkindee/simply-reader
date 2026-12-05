@@ -452,8 +452,10 @@ export function createSync(host) {
       if (merged.goals.by !== host.me()) { await host.setGoals(merged.goals.v); host.emit({ type: 'goals' }) }
     }
 
-    // ----- send what this device has
-    await uploadFiles(await host.library(), listing)
+    // ----- send what this device has. A book or cover that couldn't be sent (a slow connection,
+    // a file in use) doesn't hold back the device file: positions and notes still go, the other
+    // devices wait for a book until it's in the folder, and the failure is reported after.
+    const unsent = await uploadFiles(await host.library(), listing)
     const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
     const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
     if (body !== st.lastPushed) {
@@ -467,6 +469,7 @@ export function createSync(host) {
       st.spaceAt = host.now()
     }
     await host.saveState()
+    if (unsent) throw unsent
   }
 
   // what the merge decided, applied to this device's library
@@ -556,7 +559,10 @@ export function createSync(host) {
         if (quote && e.excerpt?.cfi !== v.cfi) e.excerpt = quote
         return false
       }
-      e.cfi = v.cfi ?? null; e.fraction = v.fraction ?? 0; e.chapter = v.chapter ?? null
+      // A position without a place but read some way (a book marked finished on a device that
+      // never opened it) keeps the place this device has: only a reset (fraction 0) clears it
+      if (v.cfi || !v.fraction) { e.cfi = v.cfi ?? null; e.chapter = v.chapter ?? null }
+      e.fraction = v.fraction ?? 0
       if (quote) e.excerpt = quote
       e.lastOpened = Math.max(e.lastOpened ?? 0, m.lastOpened ?? 0) || null
       out.moved = { id: e.id, fraction: e.fraction, chapter: e.chapter, device: host.state().devices?.[m.pos.by]?.name ?? null }
@@ -653,8 +659,17 @@ export function createSync(host) {
     if (removed) host.emit({ type: 'library', changed: [], removed })
   }
 
-  // book files and covers other devices don't have yet; books this device removed
+  // Book files and covers other devices don't have yet; books this device removed. Returns the
+  // error that stopped the uploads (the rest wait for the next sync), or null when all went.
   async function uploadFiles(lib, listing) {
+    try { await sendFiles(lib, listing) } catch (e) {
+      if (e?.kind === 'auth') throw e // nothing else can be sent either
+      console.warn('sync: files not sent', e)
+      return e
+    } finally { busy = '' }
+    return null
+  }
+  async function sendFiles(lib, listing) {
     const st = host.state()
     const todo = Object.values(lib.books).filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
     let n = 0
