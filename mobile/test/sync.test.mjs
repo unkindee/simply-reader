@@ -222,6 +222,52 @@ test('a removal question is asked once; a repeated or late answer changes nothin
   assert.ok(tab.byTitle('Back 0'), 'a late answer removes nothing')
 })
 
+test('an open removal question holds its books until it’s answered, also while a sync runs', async () => {
+  for (let i = 0; i < 30; i++) pc.addBook(`Shelf ${i}.epub`, `shelf ${i}`)
+  await pc.sync(); await tab.sync()
+  // one of six comes back before the answer: the other five (too few to ask about on their own)
+  // still wait for it
+  for (let i = 0; i < 6; i++) pc.remove(pc.byTitle(`Shelf ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  const q = tab.events.find(e => e.type === 'confirm-removal')
+  assert.equal(q?.books.length, 6)
+  tick()
+  pc.addBook('Shelf 0.epub', 'shelf 0')
+  await pc.sync(); await tab.sync()
+  assert.ok(tab.byTitle('Shelf 1'), 'not removed before the answer')
+  assert.equal(tab.engine.status().removalQuestion?.id, q.id, 'the same question still open')
+  await tab.engine.answerRemoval(false, q.id)
+  await tab.sync(); await pc.sync()
+  assert.ok(tab.byTitle('Shelf 1') && pc.byTitle('Shelf 1'), 'kept, on both devices')
+
+  // "keep them" while a sync is between its merge and its removals: kept, and not asked again
+  for (let i = 1; i < 7; i++) pc.remove(pc.byTitle(`Shelf ${i}`).id)
+  await pc.sync()
+  tab.events.length = 0
+  await tab.sync()
+  const q2 = tab.events.find(e => e.type === 'confirm-removal')
+  assert.equal(q2?.books.length, 6)
+  const handle = dropbox.handle
+  let release, reached
+  const gate = new Promise(r => (release = r)), merged = new Promise(r => (reached = r))
+  dropbox.handle = async req => { // the listing of /v1/books comes after the merge
+    if (/list_folder$/.test(req.url) && String(req.body).includes('/v1/books')) { dropbox.handle = handle; reached(); await gate }
+    return handle(req)
+  }
+  tick()
+  const running = tab.engine.now()
+  await merged
+  const answer = tab.engine.answerRemoval(false, q2.id)
+  release()
+  await answer; await running
+  assert.deepEqual(tab.events.filter(e => e.type === 'confirm-removal').map(e => e.id), [q2.id], 'asked once')
+  assert.equal(tab.engine.status().removalQuestion, null)
+  await pc.sync()
+  assert.ok(tab.byTitle('Shelf 6') && pc.byTitle('Shelf 6'), 'kept, on both devices')
+})
+
 test('a tablet joining with its own library: the PC wins shared books, its own books are added', async () => {
   const phone = device('Phone', { primary: false, dropbox })
   const p = phone.addBook('Alpha.epub', 'alpha book contents') // the same book, read elsewhere before sync

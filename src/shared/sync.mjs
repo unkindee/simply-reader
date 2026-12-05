@@ -435,13 +435,15 @@ export function createSync(host) {
 
     // ----- merge, then bring this device up to date
     const own = { stats: host.ownStats() }
+    // each book's record as merged: a book kept meanwhile isn't removed (applyRemovals)
+    const merging = new Map(Object.values(lib.books).map(e => [e, e.sync?.life]))
     const local = deviceView(lib, st, ctx(), own)
     const others = Object.values(cache.files)
     const merged = mergeViews([local, ...others])
     st.primarySeen = Math.max(st.primarySeen ?? 0, ...others.filter(f => f.device?.primary).map(f => f.writtenAt ?? 0))
     st.devices = merged.devices
     const listing = new Set((await client.list(BOOKS)).entries.map(e => e.name))
-    await apply(merged, lib, listing)
+    await apply(merged, lib, listing, merging)
     const statsOthers = {}
     for (const [dev, s] of Object.entries(merged.stats)) if (dev !== host.me()) statsOthers[dev] = s
     if (json(statsOthers) !== json(st.others)) { st.others = statsOthers; host.emit({ type: 'stats' }) }
@@ -468,7 +470,7 @@ export function createSync(host) {
   }
 
   // what the merge decided, applied to this device's library
-  async function apply(merged, lib, listing) {
+  async function apply(merged, lib, listing, merging) {
     const byHash = new Map()
     for (const e of Object.values(lib.books)) if (e.hash && !byHash.has(e.hash)) byHash.set(e.hash, e)
     const st = host.state()
@@ -477,7 +479,7 @@ export function createSync(host) {
     for (const [hash, m] of Object.entries(merged.books)) {
       const e = byHash.get(hash)
       if (m.del) {
-        if (e) removals.push({ e, m })
+        if (e) removals.push({ e, m, was: merging.get(e) })
         else if (!sameRec(st.removed?.[hash]?.life, m.life)) (st.removed ??= {})[hash] = { life: m.life, name: m.name, ext: m.ext }
         continue
       }
@@ -611,14 +613,26 @@ export function createSync(host) {
   // the open book waits until it's closed.
   async function applyRemovals(removals, lib) {
     const st = host.state()
-    removals = removals.filter(({ e }) => !host.isOpen(e))
+    // A book whose record changed since the merge stays: the user answered "keep" while this
+    // sync ran (the next run merges that answer)
+    removals = removals.filter(({ e, was }) => !host.isOpen(e) && e.sync?.life === was)
     // an approval counts for the run after it only, and a question nothing is removed for any
     // more (added back meanwhile) goes away
     const approved = held?.approved ? new Set(held.list) : null
+    const open = asking()
     if (!removals.length) { held = null; return }
+    // A question still open holds its books back, however few of them are left, until it's
+    // answered. Only books it doesn't name ask it again (with them); none of its books left: it
+    // goes away and the rest are weighed as usual
+    if (open) {
+      const asked = new Set(open.list)
+      const named = removals.filter(({ e }) => asked.has(e.hash)).length
+      if (named === removals.length) return
+      if (!named) held = null
+    }
     const total = Object.keys(lib.books).length
     const many = removals.length > 5 || (removals.length >= 3 && removals.length > total * 0.2)
-    if (many && !approved) {
+    if ((many || asking()) && !approved) {
       const list = removals.map(({ e }) => e.hash), key = [...list].sort().join()
       // Asked once: the syncs that run while it's open (on desktop the dialog holds the window,
       // and the questions would queue up behind it) see the same removals

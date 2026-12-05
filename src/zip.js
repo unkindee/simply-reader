@@ -169,8 +169,9 @@ async function writeZip(dest, entries) {
     end.writeUInt32LE(Math.min(cdSize, MAX32), 12); end.writeUInt32LE(Math.min(cdAt, MAX32), 16)
     await put(end)
     // on the disk before the rename: a safety copy is relied on as soon as it exists (a restore
-    // then deletes the books it replaced), so a power loss must not leave a named but empty zip
-    await fh.sync()
+    // then deletes the books it replaced), so a power loss must not leave a named but empty zip.
+    // A drive that can't flush (some network and virtual drives) has written it all the same.
+    await fh.sync().catch(e => { if (!['EINVAL', 'ENOTSUP', 'ENOSYS', 'EISDIR'].includes(e.code)) throw e })
     await fh.close()
   } catch (e) {
     await fh.close().catch(() => {})

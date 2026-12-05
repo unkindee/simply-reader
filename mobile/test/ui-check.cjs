@@ -197,6 +197,11 @@ async function checkSize(size, first) {
     if (!await until(win, `/Downloading Simply Reader 99\.0\.0… 40%/.test(document.querySelector('#update-text').textContent)`, 3000)) throw new Error('no download progress')
     if (!await until(win, `document.querySelector('#update-link').textContent === 'Install' && !document.querySelector('#update-link').hidden`, 3000)) throw new Error('no Install after the download')
     if (JSON.stringify((await win.webContents.executeJavaScript('window.__fake')).updates) !== '["99.0.0"]') throw new Error('the plugin wasn’t asked for 99.0.0')
+    // coming back to the app (the installer was cancelled) still offers to install the download
+    await until(win, `performance.now() > 10500`, 15000)
+    await js(win, `document.dispatchEvent(new Event('visibilitychange'))`)
+    await wait(300)
+    if (await js(win, `return document.querySelector('#update-link').textContent`) !== 'Install') throw new Error('Install was lost on coming back')
     await js(win, `document.querySelector('#update-later').click()`)
     if (!await until(win, `document.querySelector('#update-note').hidden`)) throw new Error('still shown')
   })

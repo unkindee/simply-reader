@@ -1460,10 +1460,13 @@ function openChipMenu(name, chipEl, e) {
 async function renameCollection(from, to) {
   to = to.replace(/\s+/g, ' ').trim().slice(0, 60)
   if (!to || to === from) return renderLibrary()
-  if (newCollections.delete(from)) newCollections.add(to)
   const books = Object.values(libCache).filter(b => collectionsOf(b).includes(from))
   const failed = await saveEach(books, b => ({ collections: [...new Set(collectionsOf(b).map(x => x === from ? to : x))] }))
-  if (libFilter === 'c:' + from) libFilter = 'c:' + to
+  // the books that couldn't be moved are still in the old one: it stays on screen
+  if (!failed) {
+    if (newCollections.delete(from)) newCollections.add(to)
+    if (libFilter === 'c:' + from) libFilter = 'c:' + to
+  }
   setLibFilter(libFilter)
   if (failed) toast(`${plural(failed, 'book')} couldn’t be moved to “${to}”`, 'error')
 }
@@ -4315,6 +4318,7 @@ async function checkForUpdate(force) {
   showUpdateNote()
 }
 let updating = null // the version being downloaded
+let updateReady = null // the version downloaded: the note keeps offering to install it
 function showUpdateNote() {
   if (updating) return
   let r = null
@@ -4323,13 +4327,27 @@ function showUpdateNote() {
     && newerVersion(r.version, appVersion) && stored('updateDismissed') !== r.version)
   $('#update-note').hidden = !show
   if (!show) return
-  $('#update-text').textContent = `Simply Reader ${r.version} is available.`
   const link = $('#update-link')
   link.href = r.url
-  link.textContent = CAN.appUpdate ? 'Update' : 'Download'
   link.dataset.version = r.version
-  delete link.dataset.restart
   link.hidden = $('#update-later').hidden = false
+  if (CAN.appUpdate && updateReady === r.version) return showUpdateReady(r.version)
+  $('#update-text').textContent = `Simply Reader ${r.version} is available.`
+  link.textContent = CAN.appUpdate ? 'Update' : 'Download'
+  delete link.dataset.restart
+}
+// Android's installer is on screen now; if it's cancelled, the button installs the same
+// download. Windows waits for the user to close the app for the install.
+function showUpdateReady(version) {
+  const link = $('#update-link')
+  if (api.restartToUpdate) {
+    $('#update-text').textContent = `Simply Reader ${version} is downloaded. Restart to update; your library stays as it is.`
+    link.textContent = 'Restart now'
+    link.dataset.restart = '1'
+  } else {
+    $('#update-text').textContent = `Simply Reader ${version} is ready to install. Your library stays as it is.`
+    link.textContent = 'Install'
+  }
 }
 async function installUpdate(version) {
   if (updating || !api.installUpdate) return
@@ -4342,18 +4360,8 @@ async function installUpdate(version) {
       if (total > 0) text.textContent = `Downloading Simply Reader ${version}… ${Math.min(99, Math.floor(done / total * 100))}%`
     })
     updating = null
+    updateReady = version
     showUpdateNote()
-    // Android's installer is on screen now; if it's cancelled, the button installs the same
-    // download. Windows waits for the user to close the app for the install.
-    const link = $('#update-link')
-    if (api.restartToUpdate) {
-      text.textContent = `Simply Reader ${version} is downloaded. Restart to update; your library stays as it is.`
-      link.textContent = 'Restart now'
-      link.dataset.restart = '1'
-    } else {
-      text.textContent = `Simply Reader ${version} is ready to install. Your library stays as it is.`
-      link.textContent = 'Install'
-    }
   } catch (e) {
     updating = null
     showUpdateNote()

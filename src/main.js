@@ -104,13 +104,20 @@ const writeJSON = (file, data) => {
     await fs.writeFile(tmp, JSON.stringify(w.data), { flush: true })
     await files.rename(tmp, file)
     failing.delete(file)
+    shownFailing.delete(file)
   })
   return (w.running = w.next)
 }
 // Most saves only log a failure: the data stays in memory and the file's next save writes it.
 // The window is told too, once when a file starts failing (until it saves again), or a full disk
-// would lose everything since the last save at quit without anyone knowing.
-const failing = new Set()
+// would lose everything since the last save at quit without anyone knowing. A page that isn't
+// listening yet (starting, reloading after a restore) is told when it asks for its files.
+const failing = new Map() // file → the text to show
+const shownFailing = new Set() // … of which the page on screen was told
+const tellFailing = () => {
+  if (!rendererListening || !win || win.isDestroyed()) return
+  for (const [file, text] of failing) if (!shownFailing.has(file)) { shownFailing.add(file); win.webContents.send('save-failed', text) }
+}
 const saveFailText = (file, e) => {
   if (unreadable.has(file)) return e.message // “… couldn’t be read, so it isn’t written over. Restart …”
   const what = { [LIBRARY_FILE]: 'your library', [SETTINGS_FILE]: 'your settings', [STATS_FILE]: 'your reading statistics', [SYNC_FILE]: 'the sync settings' }[file] ?? 'your data'
@@ -121,8 +128,8 @@ const saveFailText = (file, e) => {
 const logWriteError = file => e => {
   console.error('write failed', file, e)
   if (failing.has(file)) return
-  failing.add(file)
-  if (win && !win.isDestroyed()) win.webContents.send('save-failed', saveFailText(file, e))
+  failing.set(file, saveFailText(file, e))
+  tellFailing()
 }
 // IPC calls that save something; quitting waits for them (see 'will-quit')
 const inflight = new Set()
@@ -397,7 +404,7 @@ const createWindow = async () => {
   // A reload (after a restore) starts a page that isn't listening for 'open-files' yet. Only
   // the page itself counts: every book section is an iframe, and its loads must not reset this.
   win.webContents.on('did-start-navigation', e => {
-    if (e.isMainFrame && !e.isSameDocument) rendererListening = false
+    if (e.isMainFrame && !e.isSameDocument) { rendererListening = false; shownFailing.clear() }
   })
   win.loadURL('app://reader/src/renderer/index.html')
 
@@ -504,6 +511,7 @@ const assertBookPath = p => {
 
 ipcMain.handle('get-pending-files', () => {
   rendererListening = true
+  tellFailing()
   const files = pendingOpen
   pendingOpen = []
   return files
@@ -1690,15 +1698,20 @@ ipcMain.handle('sync-disconnect', async (_e, opts) => { await syncEngine.disconn
 ipcMain.handle('sync-now', (_e, wait) => syncEngine.now(typeof wait === 'number' ? wait : 0).then(() => syncEngine.status()))
 ipcMain.handle('sync-set', async (_e, o = {}) => {
   await loadSyncState()
-  if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
-  if (typeof o.primary === 'boolean') syncState.primary = o.primary
   if ('appKey' in o) {
     if (syncState.connected) throw new Error('Disconnect first to change the app key.')
     if (o.appKey && !syncLib.validAppKey(o.appKey)) throw new Error('That doesn’t look like a Dropbox app key.')
-    if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey
   }
+  // a save that fails changes nothing: sync and the dialog keep the old values
+  const keys = ['deviceName', 'primary', 'appKey'], was = Object.fromEntries(keys.map(k => [k, syncState[k]]))
+  if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
+  if (typeof o.primary === 'boolean') syncState.primary = o.primary
+  if ('appKey' in o) { if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey }
   delete syncState.lastPushed
-  await saveSyncState()
+  try { await saveSyncState() } catch (e) {
+    for (const k of keys) if (was[k] === undefined) delete syncState[k]; else syncState[k] = was[k]
+    throw e
+  }
   syncEngine.changed()
   return syncEngine.status()
 })

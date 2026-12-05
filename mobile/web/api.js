@@ -711,15 +711,20 @@ const syncApi = {
   now: async wait => { await syncEngine.now(typeof wait === 'number' ? wait : 0); return syncEngine.status() },
   async set(o = {}) {
     await loadSyncState()
-    if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
-    if (typeof o.primary === 'boolean') syncState.primary = o.primary
     if ('appKey' in o) {
       if (syncState.connected) throw new Error('Disconnect first to change the app key.')
       if (o.appKey && !validAppKey(o.appKey)) throw new Error('That doesn’t look like a Dropbox app key.')
-      if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey
     }
+    // a save that fails changes nothing: sync and the dialog keep the old values
+    const keys = ['deviceName', 'primary', 'appKey'], was = Object.fromEntries(keys.map(k => [k, syncState[k]]))
+    if (typeof o.name === 'string' && o.name.trim()) syncState.deviceName = o.name.trim().slice(0, 60)
+    if (typeof o.primary === 'boolean') syncState.primary = o.primary
+    if ('appKey' in o) { if (o.appKey) syncState.appKey = o.appKey.trim(); else delete syncState.appKey }
     delete syncState.lastPushed
-    await saveSyncState()
+    try { await saveSyncState() } catch (e) {
+      for (const k of keys) if (was[k] === undefined) delete syncState[k]; else syncState[k] = was[k]
+      throw e
+    }
     syncEngine.changed()
     return syncEngine.status()
   },
