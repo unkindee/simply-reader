@@ -452,10 +452,10 @@ export function createSync(host) {
       if (merged.goals.by !== host.me()) { await host.setGoals(merged.goals.v); host.emit({ type: 'goals' }) }
     }
 
-    // ----- send what this device has. A book or cover that couldn't be sent (a slow connection,
-    // a file in use) doesn't hold back the device file: positions and notes still go, the other
-    // devices wait for a book until it's in the folder, and the failure is reported after.
-    const unsent = await uploadFiles(await host.library(), listing)
+    // ----- send what this device has. The device file goes first, so positions and notes never
+    // wait behind a long book upload (a slow connection): the other devices download a book only
+    // once it's in the folder, and fetch a cover that isn't there yet again on their next sync.
+    // A book or cover that couldn't be sent is reported after.
     const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
     const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
     if (body !== st.lastPushed) {
@@ -464,6 +464,8 @@ export function createSync(host) {
     }
     st.lastSync = host.now()
     st.devices = { ...st.devices, [host.me()]: { ...view.device, writtenAt: view.writtenAt } }
+    await host.saveState()
+    const unsent = await uploadFiles(await host.library(), listing)
     if (!st.space || host.now() - (st.spaceAt ?? 0) > 3600e3) {
       st.space = await client.space().catch(() => st.space ?? null)
       st.spaceAt = host.now()
@@ -659,48 +661,53 @@ export function createSync(host) {
     if (removed) host.emit({ type: 'library', changed: [], removed })
   }
 
-  // Book files and covers other devices don't have yet; books this device removed. Returns the
-  // error that stopped the uploads (the rest wait for the next sync), or null when all went.
+  // Book files and covers other devices don't have yet; books this device removed. Each one is
+  // tried on its own, so one that always fails (a locked file) doesn't stop the others. Returns
+  // the first error (those wait for the next sync), or null when all went.
   async function uploadFiles(lib, listing) {
-    try { await sendFiles(lib, listing) } catch (e) {
-      if (e?.kind === 'auth') throw e // nothing else can be sent either
-      console.warn('sync: files not sent', e)
-      return e
-    } finally { busy = '' }
-    return null
+    let first = null
+    const attempt = async fn => {
+      try { await fn() } catch (e) {
+        if (e?.kind === 'auth') throw e // nothing else can be sent either
+        console.warn('sync: file not sent', e)
+        first ??= e
+      }
+    }
+    try { await sendFiles(lib, listing, attempt) } finally { busy = '' }
+    return first
   }
-  async function sendFiles(lib, listing) {
+  async function sendFiles(lib, listing, attempt) {
     const st = host.state()
     const todo = Object.values(lib.books).filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
     let n = 0
-    for (const e of todo) {
+    for (const e of todo) await attempt(async () => {
       const ref = await host.bookRef(e)
-      if (!ref) continue
+      if (!ref) return
       busy = `Uploading ${++n} of ${todo.length}…`
       emitStatus()
       await client.upload(`${BOOKS}/${e.hash}${extOf(e.storedName)}`, ref, e.size)
       listing.add(e.hash + extOf(e.storedName))
-    }
+    })
     busy = ''
     const covers = st.covers ??= {}
-    for (const e of Object.values(lib.books)) {
+    for (const e of Object.values(lib.books)) await attempt(async () => {
       // a cover chosen before sync has no record yet: the one deviceView announces it under
       const r = e.sync?.cover ?? legacyRec(ctx())
-      if (!e.hash || !e.customCover || r.by !== host.me()) continue
+      if (!e.hash || !e.customCover || r.by !== host.me()) return
       const name = coverName(e.hash, r)
-      if (covers[e.hash] === name) continue
+      if (covers[e.hash] === name) return
       const ref = await host.coverRef(e)
-      if (!ref) continue
+      if (!ref) return
       await client.upload(`${COVERS}/${name}`, ref.ref, ref.size)
       if (covers[e.hash]) await client.remove(`${COVERS}/${covers[e.hash]}`).catch(() => {})
       covers[e.hash] = name
-    }
-    for (const [hash, x] of Object.entries(st.removed ?? {})) {
-      if (x.life?.by !== host.me() || x.gone) continue
+    })
+    for (const [hash, x] of Object.entries(st.removed ?? {})) await attempt(async () => {
+      if (x.life?.by !== host.me() || x.gone) return
       await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
       if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
       x.gone = true
-    }
+    })
   }
 
   async function run() {
@@ -715,6 +722,8 @@ export function createSync(host) {
         lastErrorKind = e?.kind ?? 'network'
         console.warn('sync failed', e)
         if (e?.kind === 'auth') { host.state().connected = false; await host.saveState().catch(() => {}) }
+        // a change made while this sync ran still goes soon, not at the next poll
+        else if (again && !stopped) engine.changed()
       } finally {
         running = null
         busy = ''

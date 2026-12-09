@@ -847,7 +847,7 @@ $('#card-menu').addEventListener('click', async e => {
   else if (action === 'edit') openEditDialog(b)
   else if (action === 'collections') openCollections(b, menuAnchor)
   else if (action === 'folder') api.showInFolder(b.path).catch(() => toast('File not found', 'error'))
-  else if (action === 'finish') markFinished(b)
+  else if (action === 'finish') markFinished(b).catch(err => { console.error(err); toast('Couldn’t mark it as finished', 'error') })
   else if (action === 'reset') {
     dropPendingPosition(b.path)
     try { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }) }
@@ -1010,7 +1010,7 @@ function renderBookInfo(b, info) {
   const f = b.fraction ?? 0
   const lastOpened = t => { const w = whenRead(t); return w === 'earlier today' ? 'today' : w.replace(/^on /, '') }
   $('#info-thread').replaceChildren(...(inProgress(b) ? [thread(f)] : []))
-  $('#info-progress').textContent = b.finishedAt || f >= FINISHED ? `Finished${b.finishedAt ? ' ' + dateFmt.format(b.finishedAt) : ''}`
+  $('#info-progress').textContent = f >= FINISHED ? `Finished${b.finishedAt ? ' ' + dateFmt.format(b.finishedAt) : ''}`
     : b.lastOpened && f > 0 ? `${pct.format(f)} read, last opened ${lastOpened(b.lastOpened)}` : 'Not started'
 
   // pages: fixed pages for PDFs/comics, the count at your layout once paginated, else an estimate
@@ -2539,18 +2539,23 @@ function onRelocate(e) {
   const d = e.detail
   lastLoc = d
   const { fraction = 0, tocItem, time } = d
-  if (!sliderDragging) { $('#progress').value = fraction; fillProgress() }
+  // while a section is laid out, foliate may report its start with no fraction (NaN): not a
+  // place, and it would spoil the progress bar, the learned reading speed and the page count
+  const placed = Number.isFinite(fraction)
+  if (placed && !sliderDragging) { $('#progress').value = fraction; fillProgress() }
   $('#chapter-title').textContent = tocItem?.label?.trim() || current?.author || ''
-  $('#drawer-author').textContent = [current?.author, `${pct.format(fraction)} read`].filter(Boolean).join(', ')
+  if (placed) $('#drawer-author').textContent = [current?.author, `${pct.format(fraction)} read`].filter(Boolean).join(', ')
   updateRunningHeads()
-  syncPageEdges(fraction)
+  if (placed) syncPageEdges(fraction)
   updatePageNumbers()
-  sampleReadingSpeed(fraction)
+  if (placed) sampleReadingSpeed(fraction)
   // a move the reader made (a page turn, a jump), not one the first display or a new layout
   // reported: sync passes it to the other devices as this book's latest page
   const userMove = posReady && (jumping > 0 || layoutKey() === readLayout) && d.cfi !== libCache[current?.id]?.cfi
-  noteReading(fraction)
-  showTimeLeft(fraction, time)
+  if (placed) {
+    noteReading(fraction)
+    showTimeLeft(fraction, time)
+  }
   closeFootnote()
   hideLookup()
   setCurrentTOC(tocItem?.href)
@@ -2561,8 +2566,7 @@ function onRelocate(e) {
   // a move the reader makes saves a place before the end, and that one is synced; an unsynced
   // one would leave this device's book being read while the others still show it finished.
   const keepFinished = !userMove && (libCache[current?.id]?.fraction ?? 0) >= FINISHED && fraction < FINISHED
-  // while a section is laid out, foliate may report its start with no fraction (NaN): not a place
-  if (current && Number.isFinite(fraction) && !keepFinished) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), excerpt: excerptAt(d), ...(userMove ? { posAt: true } : {}) })
+  if (current && placed && !keepFinished) queuePosition({ cfi: d.cfi, fraction, chapter: tocItem?.label?.trim() ?? null, lastOpened: Date.now(), excerpt: excerptAt(d), ...(userMove ? { posAt: true } : {}) })
 }
 
 // the first words of the page you're on, shown in the library ("You stopped in…"); kept with

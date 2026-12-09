@@ -417,6 +417,24 @@ test('a book that couldn’t be sent doesn’t hold back positions; it goes at t
   assert.equal(fs.readFileSync(pc.byTitle('Lambda').path, 'utf8'), 'lambda contents', 'sent at the next sync')
 })
 
+test('one book that always fails doesn’t stop the books after it', async () => {
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  tab.addBook('Nu.epub', 'nu contents')
+  tab.addBook('Xi.epub', 'xi contents')
+  dropbox.handle = req => /files\/upload/.test(req.url) && String(req.body ?? '').includes('nu contents')
+    ? Promise.reject(new Error('The file changed while it was being sent')) : handle(req)
+  try {
+    tick(); await tab.engine.now()
+    assert.match(tab.engine.status().error ?? '', /changed/, 'the failure is reported')
+    await pc.sync()
+    assert.equal(fs.readFileSync(pc.byTitle('Xi').path, 'utf8'), 'xi contents', 'the next book went anyway')
+    assert.equal(pc.byTitle('Nu'), undefined, 'the failing one waits')
+  } finally { dropbox.handle = handle }
+  await tab.sync(); await pc.sync()
+  assert.equal(fs.readFileSync(pc.byTitle('Nu').path, 'utf8'), 'nu contents', 'sent once it can be')
+})
+
 test('a book marked finished where it was never opened keeps the place another device has', async () => {
   const pm = pc.addBook('Mu.epub', 'mu contents')
   await pc.sync(); await tab.sync()
