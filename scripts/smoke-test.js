@@ -271,5 +271,41 @@ module.exports = async (win, app) => {
     return [...doc.querySelectorAll('svg')].reduce((n, s) => n + s.childElementCount, 0)`)
   check('PDF highlight drawn', pdfHl > 0, `svg children=${pdfHl}`)
 
+  // --- a highlight a few pages into a chapter keeps that page's place in the book (the
+  // highlights list and sync sort by it), not the chapter's start
+  await js(`document.querySelector('#btn-library').click()`)
+  await until(`return document.body.dataset.view === 'library'`)
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(BOOKS, 'sample.epub')] }) // one book: it opens
+  await js(`document.querySelector('#lib-open').click(); document.querySelector('#add-menu [data-add=files]').click()`)
+  await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
+  await sleep(1500)
+  const hlWhere = await js(`
+    const v = document.querySelector('foliate-view'), fr = () => v.getSectionFractions()
+    for (let i = 0; i < 40; i++) {
+      const l = v.lastLocation, start = fr()[l.section.current], next = fr()[l.section.current + 1] ?? 1
+      if (l.fraction > start + (next - start) * 0.3) break
+      await v.next(); await new Promise(r => setTimeout(r, 400))
+    }
+    const l = v.lastLocation
+    const r = l.range, doc = r.startContainer.ownerDocument, w = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT)
+    w.currentNode = r.startContainer
+    let t = r.startContainer.nodeType === 3 ? r.startContainer : w.nextNode()
+    while (t && t.textContent.trim().length < 20) t = w.nextNode()
+    const range = doc.createRange(); range.setStart(t, 0); range.setEnd(t, 12)
+    doc.getSelection().removeAllRanges(); doc.getSelection().addRange(range)
+    doc.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+    await new Promise(r => setTimeout(r, 400))
+    document.querySelector('#sel-pop .hl-color[data-color="yellow"]').click()
+    return { fraction: l.fraction, start: fr()[l.section.current] }`)
+  await js(`document.querySelector('#btn-library').click()`) // saves the notes
+  await until(`return document.body.dataset.view === 'library'`)
+  await sleep(1000)
+  const hlSaved = await js(`
+    const b = Object.values((await window.api.library.get()).books).find(b => /sample\.epub$/i.test(b.path))
+    return (b?.annotations ?? []).map(a => a.fraction)`)
+  const hlF = hlSaved.at(-1)
+  check('highlight keeps its page’s place', hlSaved.length && Math.abs(hlF - hlWhere.fraction) < 0.02 && hlF > hlWhere.start + 0.001,
+    JSON.stringify({ ...hlWhere, saved: hlSaved }))
+
   check('no renderer errors', errors.length === 0, errors.slice(0, 5).join(' || '))
 }

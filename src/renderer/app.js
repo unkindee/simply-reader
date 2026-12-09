@@ -2743,7 +2743,7 @@ function updatePageNumbers() {
   const left = $('#loc-left')
   const fallback = () => {
     left.textContent = loc?.pageItem ? `Page ${loc.pageItem.label}`
-      : loc?.location ? `Loc ${loc.location.current + 1} of ${loc.location.total}` : ''
+      : Number.isFinite(loc?.location?.current) ? `Loc ${loc.location.current + 1} of ${loc.location.total}` : ''
   }
   // fixed-layout books (PDFs, comics): one page per section, so the page is always known
   if (view?.isFixedLayout) {
@@ -3578,13 +3578,14 @@ let lastHighlightColor = 'yellow'
 function locateSelection(st) {
   st.value ??= view.getCFI(st.index, st.range)
   st.chapter ??= view.getProgressOf(st.index, st.range)?.tocItem?.label?.trim() ?? ''
-  st.fraction ??= lastLoc?.index === st.index ? fractionOf(lastLoc) : fractionOf({ index: st.index })
+  // the page shown when it's in the same section (the usual case), else that section's start
+  st.fraction ??= lastLoc?.section?.current === st.index ? fractionOf(lastLoc) : fractionOf({ section: { current: st.index } })
 }
 // Where a location is in the book (0–1). While a section is laid out foliate reports no fraction
 // (NaN): its section's start stands in, so a bookmark or highlight made then sorts by its own place.
 function fractionOf(loc) {
   if (Number.isFinite(loc?.fraction)) return loc.fraction
-  const f = view?.getSectionFractions?.()[loc?.index]
+  const f = view?.getSectionFractions?.()[loc?.section?.current]
   return Number.isFinite(f) ? f : 0
 }
 function makeHighlight(st, color, note) {
