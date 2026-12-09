@@ -847,7 +847,7 @@ $('#card-menu').addEventListener('click', async e => {
   else if (action === 'edit') openEditDialog(b)
   else if (action === 'collections') openCollections(b, menuAnchor)
   else if (action === 'folder') api.showInFolder(b.path).catch(() => toast('File not found', 'error'))
-  else if (action === 'finish') markFinished(b).catch(err => { console.error(err); toast('Couldn’t mark it as finished', 'error') })
+  else if (action === 'finish') markFinished(b).catch(console.error) // a failed save has its own toast; this is the refresh after
   else if (action === 'reset') {
     dropPendingPosition(b.path)
     try { await api.library.upsert(b.path, { cfi: null, fraction: 0, lastOpened: null, chapter: null, finishedAt: null, posAt: true }) }
@@ -2537,11 +2537,12 @@ const fmtMin = m => m < 1 ? '< 1 min' : m < 60 ? `${Math.round(m)} min` : `${Mat
 
 function onRelocate(e) {
   const d = e.detail
-  lastLoc = d
   const { fraction = 0, tocItem, time } = d
   // while a section is laid out, foliate may report its start with no fraction (NaN): not a
-  // place, and it would spoil the progress bar, the learned reading speed and the page count
+  // place, and it would spoil the progress bar, the learned reading speed and the page count.
+  // A bookmark or highlight made meanwhile takes the last fraction there was.
   const placed = Number.isFinite(fraction)
+  lastLoc = placed ? d : { ...d, fraction: lastLoc?.fraction }
   if (placed && !sliderDragging) { $('#progress').value = fraction; fillProgress() }
   $('#chapter-title').textContent = tocItem?.label?.trim() || current?.author || ''
   if (placed) $('#drawer-author').textContent = [current?.author, `${pct.format(fraction)} read`].filter(Boolean).join(', ')

@@ -591,6 +591,10 @@ const syncHost = {
     url, headers: headers ?? {}, body: body == null ? undefined : String(body),
     bodyFile: bodyFile ? { path: bodyFile.ref, offset: bodyFile.offset, length: bodyFile.length } : undefined,
     saveTo: saveTo ?? undefined, timeout: timeout ?? 60000,
+  }).catch(e => {
+    // the file being sent couldn't be read: sync goes on with the next one
+    if (e?.code === 'LOCAL_FILE') e.local = true
+    throw e
   }),
   getRefresh: async () => (await SR.secretGet({ name: 'dropbox' })).value ?? null,
   setRefresh: t => SR.secretSet({ name: 'dropbox', value: t ?? undefined }),

@@ -1487,12 +1487,16 @@ async function dropboxHttp({ url, headers = {}, body, bodyFile, saveTo, timeout 
   if (u.protocol !== 'https:' || u.port || !syncLib.DROPBOX_HOSTS.includes(u.hostname)) throw new Error('Host not allowed')
   let data = body == null ? null : Buffer.from(body)
   if (bodyFile) {
-    const fh = await fs.open(bodyFile.ref, 'r')
+    // a file that can't be read is that file's failure, not the connection's: sync goes on
+    // with the next one (local)
     try {
-      data = Buffer.alloc(bodyFile.length)
-      const { bytesRead } = await fh.read(data, 0, bodyFile.length, bodyFile.offset)
-      if (bytesRead !== bodyFile.length) throw new Error('The file changed while it was being sent')
-    } finally { await fh.close() }
+      const fh = await fs.open(bodyFile.ref, 'r')
+      try {
+        data = Buffer.alloc(bodyFile.length)
+        const { bytesRead } = await fh.read(data, 0, bodyFile.length, bodyFile.offset)
+        if (bytesRead !== bodyFile.length) throw new Error('The file changed while it was being sent')
+      } finally { await fh.close() }
+    } catch (e) { e.local = true; throw e }
   }
   if (SYNC_FAKE) {
     fakeHandle ??= (await import(pathToFileURL(path.join(APP_ROOT, 'scripts', 'fake-dropbox.mjs')).href)).fakeDropbox(SYNC_FAKE).handle

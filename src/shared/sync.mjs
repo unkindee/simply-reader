@@ -454,24 +454,30 @@ export function createSync(host) {
 
     // ----- send what this device has. The device file goes first, so positions and notes never
     // wait behind a long book upload (a slow connection): the other devices download a book only
-    // once it's in the folder, and fetch a cover that isn't there yet again on their next sync.
-    // A book or cover that couldn't be sent is reported after.
-    const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
-    const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
-    if (body !== st.lastPushed) {
-      await client.writeText(`${DEVICES}/${host.me()}.json`, JSON.stringify(view))
-      st.lastPushed = body
+    // once it's in the folder. A device woken by that file may sync before a new book or cover
+    // is there, so once one has gone up the file is written again, which wakes them again (and
+    // takes along what changed during the uploads). A book or cover that couldn't be sent is
+    // returned, for run() to report.
+    const pushView = async force => {
+      const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
+      const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
+      if (force || body !== st.lastPushed) {
+        await client.writeText(`${DEVICES}/${host.me()}.json`, JSON.stringify(view))
+        st.lastPushed = body
+      }
+      st.lastSync = host.now()
+      st.devices = { ...st.devices, [host.me()]: { ...view.device, writtenAt: view.writtenAt } }
     }
-    st.lastSync = host.now()
-    st.devices = { ...st.devices, [host.me()]: { ...view.device, writtenAt: view.writtenAt } }
+    await pushView(false)
     await host.saveState()
-    const unsent = await uploadFiles(await host.library(), listing)
+    const sent = await uploadFiles(await host.library(), listing)
+    await pushView(sent.uploaded > 0)
     if (!st.space || host.now() - (st.spaceAt ?? 0) > 3600e3) {
       st.space = await client.space().catch(() => st.space ?? null)
       st.spaceAt = host.now()
     }
     await host.saveState()
-    if (unsent) throw unsent
+    return sent.error
   }
 
   // what the merge decided, applied to this device's library
@@ -662,31 +668,42 @@ export function createSync(host) {
   }
 
   // Book files and covers other devices don't have yet; books this device removed. Each one is
-  // tried on its own, so one that always fails (a locked file) doesn't stop the others. Returns
-  // the first error (those wait for the next sync), or null when all went.
+  // tried on its own: one that fails for itself (its file locked or changed, a name Dropbox
+  // refuses) doesn't stop the others. A failure that would stop them all (no connection, a full
+  // Dropbox, "wait") ends the uploads. Returns the first error (all wait for the next sync) and
+  // how many files went up.
   async function uploadFiles(lib, listing) {
-    let first = null
+    const out = { error: null, uploaded: 0 }
     const attempt = async fn => {
       try { await fn() } catch (e) {
-        if (e?.kind === 'auth') throw e // nothing else can be sent either
+        if (!(e?.local || e?.kind === 'path')) throw e
         console.warn('sync: file not sent', e)
-        first ??= e
+        out.error ??= e
       }
     }
-    try { await sendFiles(lib, listing, attempt) } finally { busy = '' }
-    return first
+    try { await sendFiles(lib, listing, attempt, out) } catch (e) {
+      if (e?.kind === 'auth') throw e // the device file can't go either: run() reports it
+      console.warn('sync: files not sent', e)
+      out.error = e
+    } finally { busy = '' }
+    return out
   }
-  async function sendFiles(lib, listing, attempt) {
+  // reading this device's own file: a failure is the file's, not the connection's
+  const local = async fn => {
+    try { return await fn() } catch (e) { throw Object.assign(e instanceof Error ? e : new Error(String(e)), { local: true }) }
+  }
+  async function sendFiles(lib, listing, attempt, out) {
     const st = host.state()
     const todo = Object.values(lib.books).filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
     let n = 0
     for (const e of todo) await attempt(async () => {
-      const ref = await host.bookRef(e)
+      const ref = await local(() => host.bookRef(e))
       if (!ref) return
       busy = `Uploading ${++n} of ${todo.length}…`
       emitStatus()
       await client.upload(`${BOOKS}/${e.hash}${extOf(e.storedName)}`, ref, e.size)
       listing.add(e.hash + extOf(e.storedName))
+      out.uploaded++
     })
     busy = ''
     const covers = st.covers ??= {}
@@ -696,11 +713,12 @@ export function createSync(host) {
       if (!e.hash || !e.customCover || r.by !== host.me()) return
       const name = coverName(e.hash, r)
       if (covers[e.hash] === name) return
-      const ref = await host.coverRef(e)
+      const ref = await local(() => host.coverRef(e))
       if (!ref) return
       await client.upload(`${COVERS}/${name}`, ref.ref, ref.size)
       if (covers[e.hash]) await client.remove(`${COVERS}/${covers[e.hash]}`).catch(() => {})
       covers[e.hash] = name
+      out.uploaded++
     })
     for (const [hash, x] of Object.entries(st.removed ?? {})) await attempt(async () => {
       if (x.life?.by !== host.me() || x.gone) return
@@ -715,15 +733,21 @@ export function createSync(host) {
     running = (async () => {
       emitStatus()
       try {
-        do { again = false; await syncOnce() } while (again && !stopped)
-        lastError = null; lastErrorKind = null
+        // A book or cover that wasn't sent ends the loop and isn't tried again before the next
+        // poll: on desktop this device's own file write wakes the long-poll (again), which would
+        // otherwise send a book that keeps failing over and over. The device file went anyway.
+        let unsent = null
+        do { again = false; unsent = await syncOnce() } while (again && !stopped && !unsent)
+        lastError = unsent ? String(unsent.message ?? unsent) : null
+        lastErrorKind = unsent ? unsent.kind ?? 'network' : null
       } catch (e) {
         lastError = String(e?.message ?? e)
         lastErrorKind = e?.kind ?? 'network'
         console.warn('sync failed', e)
         if (e?.kind === 'auth') { host.state().connected = false; await host.saveState().catch(() => {}) }
-        // a change made while this sync ran still goes soon, not at the next poll
-        else if (again && !stopped) engine.changed()
+        // a change made while this sync ran (it failed before sending it) goes soon, not at the
+        // next poll; not when Dropbox asked to wait
+        else if (again && !stopped && e?.kind !== 'later') engine.changed()
       } finally {
         running = null
         busy = ''

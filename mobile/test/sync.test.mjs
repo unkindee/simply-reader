@@ -422,8 +422,9 @@ test('one book that always fails doesn’t stop the books after it', async () =>
   const handle = dropbox.handle
   tab.addBook('Nu.epub', 'nu contents')
   tab.addBook('Xi.epub', 'xi contents')
+  // the file can't be read (hosts mark that error local): only that book waits
   dropbox.handle = req => /files\/upload/.test(req.url) && String(req.body ?? '').includes('nu contents')
-    ? Promise.reject(new Error('The file changed while it was being sent')) : handle(req)
+    ? Promise.reject(Object.assign(new Error('The file changed while it was being sent'), { local: true })) : handle(req)
   try {
     tick(); await tab.engine.now()
     assert.match(tab.engine.status().error ?? '', /changed/, 'the failure is reported')
@@ -433,6 +434,46 @@ test('one book that always fails doesn’t stop the books after it', async () =>
   } finally { dropbox.handle = handle }
   await tab.sync(); await pc.sync()
   assert.equal(fs.readFileSync(pc.byTitle('Nu').path, 'utf8'), 'nu contents', 'sent once it can be')
+})
+
+test('no connection stops the uploads at the first book; a change meanwhile doesn’t send it again', async () => {
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  let tries = 0
+  dropbox.handle = async req => {
+    if (/files\/upload/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/books/')) {
+      tries++
+      tab.engine.now() // a change during the sync (on desktop: its own device file wakes the long-poll)
+      throw new Error('net::ERR_INTERNET_DISCONNECTED')
+    }
+    return handle(req)
+  }
+  try {
+    tab.addBook('Omicron.epub', 'omicron contents')
+    tab.addBook('Pi.epub', 'pi contents')
+    tick(); await tab.engine.now()
+    assert.equal(tries, 1, 'one try, not one per book or per run')
+    assert.match(tab.engine.status().error ?? '', /DISCONNECTED/)
+  } finally { dropbox.handle = handle }
+  await tab.sync(); await pc.sync()
+  assert.ok(pc.byTitle('Omicron') && pc.byTitle('Pi'), 'both go once it’s back')
+})
+
+test('the device file is written again once a new book is in the folder', async () => {
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle, order = []
+  dropbox.handle = req => {
+    const arg = req.headers['Dropbox-API-Arg'] ?? ''
+    if (/files\/upload/.test(req.url)) order.push(arg.includes('/v1/books/') ? 'book' : arg.includes('/v1/devices/') ? 'device' : 'other')
+    return handle(req)
+  }
+  try {
+    tab.addBook('Rho.epub', 'rho contents')
+    tick(); await tab.engine.now()
+  } finally { dropbox.handle = handle }
+  assert.deepEqual(order, ['device', 'book', 'device'], 'positions first; then a write that wakes the others for the book')
+  await pc.sync()
+  assert.equal(fs.readFileSync(pc.byTitle('Rho').path, 'utf8'), 'rho contents')
 })
 
 test('a book marked finished where it was never opened keeps the place another device has', async () => {

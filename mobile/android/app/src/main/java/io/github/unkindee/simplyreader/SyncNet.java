@@ -33,7 +33,29 @@ final class SyncNet {
         String text = "";
     }
 
+    /** The file being sent couldn't be read: that file's failure, not the connection's, so sync
+     *  goes on with the next one (rejected as LOCAL_FILE) */
+    static final class LocalFileException extends IOException {
+        LocalFileException(String message, Throwable cause) { super(message, cause); }
+    }
+
     private SyncNet() {}
+
+    private static RandomAccessFile openLocal(File f, long offset) throws IOException {
+        RandomAccessFile in = null;
+        try {
+            in = new RandomAccessFile(f, "r");
+            in.seek(offset);
+            return in;
+        } catch (IOException e) {
+            if (in != null) try { in.close(); } catch (IOException ignored) {}
+            throw new LocalFileException(e.getMessage(), e);
+        }
+    }
+
+    private static int readLocal(RandomAccessFile in, byte[] buf, int len) throws IOException {
+        try { return in.read(buf, 0, len); } catch (IOException e) { throw new LocalFileException(e.getMessage(), e); }
+    }
 
     static Response post(String url, Map<String, String> headers, byte[] body, File bodyFile, long offset, long length,
                          File saveTo, int timeoutMs) throws IOException {
@@ -52,13 +74,12 @@ final class SyncNet {
             c.setFixedLengthStreamingMode(size);
             try (OutputStream out = c.getOutputStream()) {
                 if (bodyFile != null) {
-                    try (RandomAccessFile in = new RandomAccessFile(bodyFile, "r")) {
-                        in.seek(offset);
+                    try (RandomAccessFile in = openLocal(bodyFile, offset)) {
                         byte[] buf = new byte[256 * 1024];
                         long left = length;
                         while (left > 0) {
-                            int n = in.read(buf, 0, (int) Math.min(buf.length, left));
-                            if (n <= 0) throw new IOException("The file changed while it was being sent");
+                            int n = readLocal(in, buf, (int) Math.min(buf.length, left));
+                            if (n <= 0) throw new LocalFileException("The file changed while it was being sent", null);
                             out.write(buf, 0, n);
                             left -= n;
                         }

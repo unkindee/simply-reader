@@ -781,6 +781,8 @@ public class SimplyReaderPlugin extends Plugin {
                 r.put("headers", rh);
                 r.put("text", res.text);
                 call.resolve(r);
+            } catch (SyncNet.LocalFileException e) {
+                call.reject(Storage.friendly(e.getMessage()), "LOCAL_FILE", e);
             } catch (Exception e) {
                 call.reject(Storage.friendly(e.getMessage()), e);
             }
