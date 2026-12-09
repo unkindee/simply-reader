@@ -20,6 +20,11 @@ const DEVICES = `${ROOT}/devices`, BOOKS = `${ROOT}/books`, COVERS = `${ROOT}/co
 const CHUNK = 8 * 1024 * 1024 // upload piece: one request each, so no request body is bigger
 const PUSH_DELAY = 30e3 // a local change is sent this long after the last one
 const PULL_EVERY = 5 * 60e3
+// A book or cover that failed waits this long before it's sent again (a file that can't be read,
+// a slow link): the syncs meanwhile still send positions and notes, and don't spend the
+// connection on it each time. A failure that stops every upload (no connection, a full Dropbox,
+// "wait") holds back all of them as long.
+const FILE_RETRY = PULL_EVERY
 
 // ---------------------------------------------------------------- change records
 export const rec = (ctx, extra) => ({ at: ctx.now, by: ctx.me, ...(ctx.primary ? { pri: 1 } : { base: ctx.base || 0 }), ...extra })
@@ -380,6 +385,11 @@ export function createSync(host) {
     getRefresh: () => host.getRefresh(), setRefresh: t => host.setRefresh(t) })
   let running = null, again = false, pushTimer = null, pullTimer = null, stopped = false
   let busy = '', lastError = null, lastErrorKind = null
+  // uploads that failed: key → { at, error }; filesPaused holds back all of them (FILE_RETRY)
+  const failedFiles = new Map()
+  let filesPaused = null // { at, until, error }
+  // the user turned sync off while a sync ran: it stops before writing anything more
+  const turnedOff = () => !host.state().connected
   // removals waiting for the user: { id, key, list (hashes), books, devices, approved }
   let held = null, questions = 0
   const asking = () => (held && !held.approved ? held : null)
@@ -459,6 +469,7 @@ export function createSync(host) {
     // takes along what changed during the uploads). A book or cover that couldn't be sent is
     // returned, for run() to report.
     const pushView = async force => {
+      if (turnedOff()) throw new SyncError('Sync was turned off', { kind: 'off' })
       const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
       const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
       if (force || body !== st.lastPushed) {
@@ -667,22 +678,39 @@ export function createSync(host) {
     if (removed) host.emit({ type: 'library', changed: [], removed })
   }
 
-  // Book files and covers other devices don't have yet; books this device removed. Each one is
-  // tried on its own: one that fails for itself (its file locked or changed, a name Dropbox
-  // refuses) doesn't stop the others. A failure that would stop them all (no connection, a full
-  // Dropbox, "wait") ends the uploads. Returns the first error (all wait for the next sync) and
-  // how many files went up.
+  // Books this device removed, custom covers and book files other devices don't have yet, in that
+  // order and the books smallest first: a large book on a slow link goes last, so it doesn't
+  // keep the rest from going. Each one is tried on its own: one that fails for itself (its file
+  // can't be read, a name Dropbox refuses) waits FILE_RETRY and the others go on; any other
+  // failure (no connection, a full Dropbox, "wait", a timeout) stops the uploads and holds them
+  // all back as long. Returns the first error (for run() to report) and how many went up.
   async function uploadFiles(lib, listing) {
     const out = { error: null, uploaded: 0 }
-    const attempt = async fn => {
-      try { await fn() } catch (e) {
-        if (!(e?.local || e?.kind === 'path')) throw e
-        console.warn('sync: file not sent', e)
-        out.error ??= e
+    // (a clock set back doesn't keep them waiting)
+    if (filesPaused && host.now() >= filesPaused.at && host.now() < filesPaused.until) { out.error = filesPaused.error; return out }
+    filesPaused = null
+    const attempt = async (key, label, fn) => {
+      if (turnedOff()) throw new SyncError('Sync was turned off', { kind: 'off' })
+      const failed = failedFiles.get(key)
+      if (failed && host.now() >= failed.at && host.now() - failed.at < FILE_RETRY) { out.error ??= failed.error; return }
+      try {
+        await fn()
+        failedFiles.delete(key)
+      } catch (e) {
+        if (e?.kind === 'auth' || e?.kind === 'off') throw e
+        if (!(e?.local || e?.kind === 'path')) {
+          filesPaused = { at: host.now(), until: host.now() + Math.max(FILE_RETRY, (e?.retryAfter ?? 0) * 1000), error: e }
+          failedFiles.set(key, { at: host.now(), error: e })
+          throw e
+        }
+        console.warn('sync: file not sent', label, e)
+        const error = new SyncError(`“${label}” wasn’t sent: ${e.local ? 'its file couldn’t be read' : 'Dropbox didn’t take it'}. It’s tried again in a few minutes.`, { kind: 'file', cause: e })
+        failedFiles.set(key, { at: host.now(), error })
+        out.error ??= error
       }
     }
     try { await sendFiles(lib, listing, attempt, out) } catch (e) {
-      if (e?.kind === 'auth') throw e // the device file can't go either: run() reports it
+      if (e?.kind === 'auth' || e?.kind === 'off') throw e // nothing else can go either: run() reports it
       console.warn('sync: files not sent', e)
       out.error = e
     } finally { busy = '' }
@@ -694,38 +722,46 @@ export function createSync(host) {
   }
   async function sendFiles(lib, listing, attempt, out) {
     const st = host.state()
-    const todo = Object.values(lib.books).filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
-    let n = 0
-    for (const e of todo) await attempt(async () => {
-      const ref = await local(() => host.bookRef(e))
-      if (!ref) return
-      busy = `Uploading ${++n} of ${todo.length}…`
-      emitStatus()
-      await client.upload(`${BOOKS}/${e.hash}${extOf(e.storedName)}`, ref, e.size)
-      listing.add(e.hash + extOf(e.storedName))
-      out.uploaded++
-    })
-    busy = ''
     const covers = st.covers ??= {}
-    for (const e of Object.values(lib.books)) await attempt(async () => {
+    for (const [hash, x] of Object.entries(st.removed ?? {})) {
+      if (x.life?.by !== host.me() || x.gone) continue
+      await attempt(`rm:${hash}`, x.name ?? 'A removed book', async () => {
+        await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
+        if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
+        x.gone = true
+      })
+    }
+    for (const e of Object.values(lib.books)) {
       // a cover chosen before sync has no record yet: the one deviceView announces it under
       const r = e.sync?.cover ?? legacyRec(ctx())
-      if (!e.hash || !e.customCover || r.by !== host.me()) return
+      if (!e.hash || !e.customCover || r.by !== host.me()) continue
       const name = coverName(e.hash, r)
-      if (covers[e.hash] === name) return
-      const ref = await local(() => host.coverRef(e))
-      if (!ref) return
-      await client.upload(`${COVERS}/${name}`, ref.ref, ref.size)
-      if (covers[e.hash]) await client.remove(`${COVERS}/${covers[e.hash]}`).catch(() => {})
-      covers[e.hash] = name
-      out.uploaded++
-    })
-    for (const [hash, x] of Object.entries(st.removed ?? {})) await attempt(async () => {
-      if (x.life?.by !== host.me() || x.gone) return
-      await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
-      if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
-      x.gone = true
-    })
+      if (covers[e.hash] === name) continue
+      await attempt(`cover:${name}`, `The cover of ${e.title ?? e.storedName}`, async () => {
+        const ref = await local(() => host.coverRef(e))
+        if (!ref) return
+        await client.upload(`${COVERS}/${name}`, ref.ref, ref.size)
+        if (covers[e.hash]) await client.remove(`${COVERS}/${covers[e.hash]}`).catch(() => {})
+        covers[e.hash] = name
+        out.uploaded++
+      })
+    }
+    const todo = Object.values(lib.books)
+      .filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
+      .sort((a, b) => (a.size ?? 0) - (b.size ?? 0))
+    let n = 0
+    for (const e of todo) {
+      const file = e.hash + extOf(e.storedName)
+      await attempt(`book:${file}`, e.title ?? e.storedName, async () => {
+        const ref = await local(() => host.bookRef(e))
+        if (!ref) return
+        busy = `Uploading ${++n} of ${todo.length}…`
+        emitStatus()
+        await client.upload(`${BOOKS}/${file}`, ref, e.size)
+        listing.add(file)
+        out.uploaded++
+      })
+    }
   }
 
   async function run() {
@@ -733,14 +769,15 @@ export function createSync(host) {
     running = (async () => {
       emitStatus()
       try {
-        // A book or cover that wasn't sent ends the loop and isn't tried again before the next
-        // poll: on desktop this device's own file write wakes the long-poll (again), which would
-        // otherwise send a book that keeps failing over and over. The device file went anyway.
+        // A book or cover that wasn't sent doesn't end the loop: it waits FILE_RETRY (uploadFiles),
+        // so the runs asked for meanwhile (a change, an answered removal question; on desktop this
+        // device's own file write wakes the long-poll) go at once without sending it again.
         let unsent = null
-        do { again = false; unsent = await syncOnce() } while (again && !stopped && !unsent)
+        do { again = false; unsent = await syncOnce() } while (again && !stopped)
         lastError = unsent ? String(unsent.message ?? unsent) : null
         lastErrorKind = unsent ? unsent.kind ?? 'network' : null
       } catch (e) {
+        if (e?.kind === 'off') { lastError = null; lastErrorKind = null; return } // disconnect() stopped it
         lastError = String(e?.message ?? e)
         lastErrorKind = e?.kind ?? 'network'
         console.warn('sync failed', e)
@@ -819,6 +856,12 @@ export function createSync(host) {
     },
     async disconnect({ removeDeviceFile } = {}) {
       const st = host.state()
+      // a sync still running stops before it writes anything more (turnedOff); one write already
+      // on its way gets a moment to land, so the device file removed below stays removed
+      st.connected = false
+      clearTimeout(pushTimer)
+      if (running) await Promise.race([running, new Promise(r => setTimeout(r, 10e3))])
+      failedFiles.clear(); filesPaused = null
       if (removeDeviceFile) await client.remove(`${DEVICES}/${host.me()}.json`).catch(() => {})
       await client.revoke()
       await host.setRefresh(null)

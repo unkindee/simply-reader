@@ -2018,7 +2018,8 @@ const ago = t => {
 }
 function renderSyncButton() {
   const b = $('#lib-sync')
-  const s = syncStatus, error = !!(s.connected && s.error) || s.errorKind === 'auth'
+  // a book or cover that wasn't sent (errorKind 'file') isn't a failed sync: the rest went
+  const s = syncStatus, error = !!(s.connected && s.error && s.errorKind !== 'file') || s.errorKind === 'auth'
   b.classList.toggle('syncing', !!(s.connected && s.syncing))
   b.classList.toggle('error', error)
   const text = !s.connected ? (s.errorKind === 'auth' ? 'Sync needs you to sign in again' : 'Sync is off')
@@ -2048,7 +2049,7 @@ function renderSyncDialog() {
   if (!s.syncing && $('#sy-status').textContent === 'Connected. Syncing…') $('#sy-status').textContent = ''
   $('#sy-error').hidden = !s.error
   $('#sy-error').classList.add('error')
-  $('#sy-error').textContent = s.error ? `The last sync failed: ${s.error}` : ''
+  $('#sy-error').textContent = !s.error ? '' : s.errorKind === 'file' ? s.error : `The last sync failed: ${s.error}`
   if (document.activeElement !== $('#sy-name')) $('#sy-name').value = s.deviceName ?? ''
   $('#sy-primary').checked = !!s.primary
   const list = $('#sy-devices')
@@ -2540,9 +2541,9 @@ function onRelocate(e) {
   const { fraction = 0, tocItem, time } = d
   // while a section is laid out, foliate may report its start with no fraction (NaN): not a
   // place, and it would spoil the progress bar, the learned reading speed and the page count.
-  // A bookmark or highlight made meanwhile takes the last fraction there was.
+  // A bookmark or highlight made meanwhile takes its section's start (fractionOf).
   const placed = Number.isFinite(fraction)
-  lastLoc = placed ? d : { ...d, fraction: lastLoc?.fraction }
+  lastLoc = d
   if (placed && !sliderDragging) { $('#progress').value = fraction; fillProgress() }
   $('#chapter-title').textContent = tocItem?.label?.trim() || current?.author || ''
   if (placed) $('#drawer-author').textContent = [current?.author, `${pct.format(fraction)} read`].filter(Boolean).join(', ')
@@ -3458,7 +3459,7 @@ function toggleBookmark() {
     let text = ''
     try { text = lastLoc.range?.toString().replace(/\s+/g, ' ').trim().slice(0, 180) ?? '' } catch {}
     bookmarks.push({
-      cfi: CFI.collapse(lastLoc.cfi), fraction: lastLoc.fraction,
+      cfi: CFI.collapse(lastLoc.cfi), fraction: fractionOf(lastLoc),
       chapter: lastLoc.tocItem?.label?.trim() ?? '', text, created: Date.now(),
     })
     bookmarks.sort((a, b) => (a.fraction ?? 0) - (b.fraction ?? 0))
@@ -3577,7 +3578,14 @@ let lastHighlightColor = 'yellow'
 function locateSelection(st) {
   st.value ??= view.getCFI(st.index, st.range)
   st.chapter ??= view.getProgressOf(st.index, st.range)?.tocItem?.label?.trim() ?? ''
-  st.fraction ??= lastLoc?.fraction ?? 0
+  st.fraction ??= lastLoc?.index === st.index ? fractionOf(lastLoc) : fractionOf({ index: st.index })
+}
+// Where a location is in the book (0–1). While a section is laid out foliate reports no fraction
+// (NaN): its section's start stands in, so a bookmark or highlight made then sorts by its own place.
+function fractionOf(loc) {
+  if (Number.isFinite(loc?.fraction)) return loc.fraction
+  const f = view?.getSectionFractions?.()[loc?.index]
+  return Number.isFinite(f) ? f : 0
 }
 function makeHighlight(st, color, note) {
   locateSelection(st)
