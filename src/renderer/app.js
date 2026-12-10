@@ -2048,7 +2048,8 @@ function renderSyncDialog() {
   $('#sy-last').textContent = s.busy || (s.syncing ? 'Syncing…' : s.lastSync ? `Synced ${ago(s.lastSync)}` : 'Not synced yet')
   if (!s.syncing && $('#sy-status').textContent === 'Connected. Syncing…') $('#sy-status').textContent = ''
   $('#sy-error').hidden = !s.error
-  $('#sy-error').classList.add('error')
+  // a book or cover that wasn't sent is a note, not a failed sync (the button says so too)
+  $('#sy-error').classList.toggle('error', s.errorKind !== 'file')
   $('#sy-error').textContent = !s.error ? '' : s.errorKind === 'file' ? s.error : `The last sync failed: ${s.error}`
   if (document.activeElement !== $('#sy-name')) $('#sy-name').value = s.deviceName ?? ''
   $('#sy-primary').checked = !!s.primary

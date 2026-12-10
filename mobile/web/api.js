@@ -624,6 +624,7 @@ const syncHost = {
     return st.exists ? { ref: `covers/${e.id}.jpg`, size: st.size } : null
   },
   tempRef: async name => `${SYNC_TMP}/${hex(crypto.getRandomValues(new Uint8Array(6)))}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`,
+  dropTemp: tmp => removePath(tmp).catch(() => {}),
   async placeBook(tmp, name, hash) {
     if ((await SR.hashFile({ path: tmp })).sha256 !== hash) { await removePath(tmp); return null }
     const base = fitName(portableName(name))

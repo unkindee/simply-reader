@@ -47,8 +47,9 @@ export function device(name, { primary = false, dropbox }) {
     bookRef: async e => fs.existsSync(e.path) ? e.path : null,
     coverRef: async e => { const f = path.join(covers, e.id + '.jpg'); return fs.existsSync(f) ? { ref: f, size: fs.statSync(f).size } : null },
     tempRef: async n => path.join(tmp, crypto.randomBytes(4).toString('hex') + n),
+    dropTemp: async t => fs.rmSync(t, { force: true }),
     async placeBook(t, n, hash) {
-      if (sha(fs.readFileSync(t)) !== hash) return null
+      if (sha(fs.readFileSync(t)) !== hash) { fs.rmSync(t, { force: true }); return null } // as main.js and the adapter do
       let dest = path.join(books, n)
       for (let k = 2; fs.existsSync(dest); k++) dest = path.join(books, n.replace(/(\.\w+)$/, ` (${k})$1`))
       fs.renameSync(t, dest)

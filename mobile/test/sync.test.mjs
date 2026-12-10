@@ -1,7 +1,7 @@
 // The sync engine (src/shared/sync.mjs) with simulated devices that share a fake Dropbox
 // (scripts/fake-dropbox.mjs): each device has its own library, files and state, kept the way
 // desktop main keeps them. Run with: npm test
-import { test, before } from 'node:test'
+import { test, before, mock } from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -11,6 +11,15 @@ import { pickRec, totalStats } from '../../src/shared/sync.mjs'
 import { fakeDropbox } from '../../scripts/fake-dropbox.mjs'
 import { TMP, tick, sha, device, clock } from './sync-device.mjs'
 const RETRY = 5 * 60e3 + 1 // a book that failed is sent again after FILE_RETRY (sync.mjs)
+// waits until fn() is true, in real time and without timers (some tests mock them)
+const until = async (fn, ms = 3000) => {
+  const end = Date.now() + ms
+  while (!fn()) {
+    if (Date.now() > end) throw new Error('timed out waiting')
+    await new Promise(r => setImmediate(r))
+  }
+}
+const deviceFile = d => path.join(TMP, 'dropbox', 'v1', 'devices', `${d.state.deviceId}.json`)
 let dropbox, pc, tab
 before(() => {
   dropbox = fakeDropbox(path.join(TMP, 'dropbox'))
@@ -431,7 +440,7 @@ test('one book that always fails doesn’t stop the books after it', async () =>
     tick(); await tab.engine.now()
     const st = tab.engine.status()
     assert.equal(st.errorKind, 'file', 'not a failed sync: the rest went')
-    assert.match(st.error ?? '', /^“Nu” wasn’t sent: its file couldn’t be read/, 'named, without the raw path')
+    assert.match(st.error ?? '', /^“Nu” wasn’t sent\. Its file couldn’t be read\. It’s tried again/, 'named, without the raw path')
     await pc.sync()
     assert.equal(fs.readFileSync(pc.byTitle('Xi').path, 'utf8'), 'xi contents', 'the next book went anyway')
     assert.equal(pc.byTitle('Nu'), undefined, 'the failing one waits')
@@ -466,7 +475,7 @@ test('a connection failure stops the uploads at the first book; a change meanwhi
     tick(); await tab.engine.now()
     assert.equal(tries, 1, 'one try, not one per book or per run')
     assert.equal(runs, 2, 'the run asked for meanwhile ran at once')
-    assert.match(tab.engine.status().error ?? '', /^“Pi” wasn’t sent: net::ERR_INTERNET_DISCONNECTED/)
+    assert.match(tab.engine.status().error ?? '', /^“Pi” wasn’t sent\. net::ERR_INTERNET_DISCONNECTED\. It’s tried again/)
     assert.equal(tab.engine.status().errorKind, 'file', 'the device file went: not a failed sync')
   } finally { dropbox.handle = handle }
   await pc.sync()
@@ -570,12 +579,57 @@ test('a removal that fails says so', async () => {
     tab.remove(b.id)
     tick(); await tab.engine.now()
     assert.equal(tab.engine.status().errorKind, 'file')
-    assert.match(tab.engine.status().error ?? '', /^“Psi\.epub” wasn’t removed from Dropbox/)
+    assert.match(tab.engine.status().error ?? '', /^“Psi\.epub” wasn’t removed from Dropbox\. Dropbox refused it\./)
   } finally { dropbox.handle = handle }
   tick(RETRY); await tab.sync()
 })
 
-// last: it disconnects the tablet
+test('a page read while a book uploads goes before the upload ends', async () => {
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  let release, started
+  const hold = new Promise(r => { release = r }), uploading = new Promise(r => { started = r })
+  dropbox.handle = async req => {
+    if (/files\/upload/.test(req.url) && String(req.body ?? '').includes('theta contents')) { started(); await hold }
+    return handle(req)
+  }
+  let run
+  try {
+    tab.addBook('Theta.epub', 'theta contents')
+    tick(); run = tab.engine.now()
+    await uploading
+    tab.read(tab.byTitle('Alpha').id, 0.47)
+    tab.engine.now() // the window hidden, or the app closing
+    await until(() => fs.readFileSync(deviceFile(tab), 'utf8').includes('"fraction":0.47'))
+    await pc.sync()
+    assert.equal(pc.byTitle('Alpha').fraction, 0.47, 'the page went while the book was still uploading')
+    assert.equal(pc.byTitle('Theta'), undefined, 'the book hadn’t gone yet')
+  } finally { release(); dropbox.handle = handle }
+  await run
+  await pc.sync()
+  assert.ok(pc.byTitle('Theta'), 'then the book')
+})
+
+test('a book that failed goes again as soon as its wait ends, not at the poll after', async () => {
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  let tries = 0
+  dropbox.handle = req => /files\/upload/.test(req.url) && String(req.body ?? '').includes('iota contents') && !tries++
+    ? Promise.reject(new Error('The connection to Dropbox timed out')) : handle(req)
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    tab.addBook('Iota.epub', 'iota contents')
+    tick(); await tab.engine.now()
+    assert.equal(tries, 1)
+    tick(RETRY); mock.timers.tick(RETRY + 1000) // five minutes later, nothing else happened
+    await until(() => tries === 2 && !tab.engine.status().syncing)
+  } finally { mock.timers.reset(); dropbox.handle = handle }
+  assert.equal(tab.engine.status().error, null, 'sent')
+  await pc.sync()
+  assert.ok(pc.byTitle('Iota'))
+})
+
+// last: they disconnect the tablet
 test('disconnecting while a book uploads: the removed device file stays removed', async () => {
   await tab.sync(); await pc.sync()
   const handle = dropbox.handle
@@ -619,4 +673,81 @@ test('disconnecting during a long upload doesn’t end in “sign in again”', 
   assert.equal(st.connected, false)
   assert.equal(st.errorKind, null, 'turned off, not signed out')
   assert.equal(st.error, null)
+})
+
+test('a book that finishes downloading as sync is turned off isn’t added; its temp file goes', async () => {
+  await tab.connect()
+  await pc.sync()
+  pc.addBook('Kappa.epub', 'kappa contents')
+  await pc.sync()
+  const tmpDir = path.join(tab.dir, 'tmp'), was = fs.readdirSync(tmpDir)
+  const handle = dropbox.handle
+  let off
+  dropbox.handle = async req => {
+    if (/files\/download/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/books/') && !off) {
+      off = tab.engine.disconnect() // the user clicks Disconnect meanwhile
+      await new Promise(r => setTimeout(r, 50))
+    }
+    return handle(req)
+  }
+  try { tick(); await tab.engine.now(); await off } finally { dropbox.handle = handle }
+  assert.ok(off, 'the download ran')
+  assert.equal(tab.byTitle('Kappa'), undefined, 'not added')
+  assert.deepEqual(fs.readdirSync(tmpDir), was, 'its temp file is gone')
+  assert.equal(tab.engine.status().error, null)
+})
+
+test('connecting again while a sync from before still waits on Dropbox: it starts over on the new connection', async () => {
+  await tab.connect()
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  let release, started, held = 0
+  const hold = new Promise(r => { release = r }), uploading = new Promise(r => { started = r })
+  dropbox.handle = async req => {
+    if (/files\/upload/.test(req.url) && String(req.body ?? '').includes('zeta contents') && !held++) {
+      started(); await hold
+      throw new Error('net::ERR_CONNECTION_RESET')
+    }
+    return handle(req)
+  }
+  let run
+  try {
+    tab.addBook('Zeta.epub', 'zeta contents')
+    tick(); run = tab.engine.now()
+    await uploading
+    // Disconnect stops waiting for that sync after 10 s, and the user connects again at once
+    mock.timers.enable({ apis: ['setTimeout'] })
+    try {
+      let done = false
+      const off = tab.engine.disconnect({ removeDeviceFile: true }).then(() => { done = true })
+      for (let i = 0; i < 50 && !done; i++) { await new Promise(r => setImmediate(r)); mock.timers.tick(10e3) }
+      await off
+    } finally { mock.timers.reset() }
+    assert.equal(fs.existsSync(deviceFile(tab)), false)
+    await tab.engine.connect({ code: 'x', verifier: 'v' })
+  } finally { release(); dropbox.handle = handle }
+  await run // its request fails now, under the new connection
+  const st = tab.engine.status()
+  assert.equal(st.connected, true)
+  assert.equal(st.error, null, 'the old sync’s failure isn’t held against the new connection')
+  assert.ok(fs.existsSync(deviceFile(tab)), 'it started over: its device file is back')
+  await pc.sync()
+  assert.equal(fs.readFileSync(pc.byTitle('Zeta').path, 'utf8'), 'zeta contents', 'and the book went at once')
+})
+
+test('a disconnect that can’t be saved keeps sync on; one that fails after that is still saved as off', async () => {
+  await tab.sync()
+  const { saveState, setRefresh } = tab.host
+  tab.host.saveState = async () => { throw new Error('ENOSPC: no space left on device') }
+  try { await assert.rejects(tab.engine.disconnect(), /ENOSPC/) } finally { tab.host.saveState = saveState }
+  assert.equal(tab.engine.status().connected, true, 'nothing changed: still on, as saved')
+  await tab.sync()
+  let saved = null
+  tab.host.saveState = async () => { saved = structuredClone(tab.state) }
+  tab.host.setRefresh = async () => { throw new Error('The key store is locked') }
+  tab.events.length = 0
+  try { await assert.rejects(tab.engine.disconnect(), /key store/) } finally { Object.assign(tab.host, { saveState, setRefresh }) }
+  assert.equal(saved?.connected, false, 'off was saved first: still off at the next start')
+  assert.equal(tab.engine.status().connected, false)
+  assert.equal(tab.events.filter(e => e.type === 'status').pop()?.status.connected, false, 'the window is told')
 })

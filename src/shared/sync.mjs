@@ -32,6 +32,8 @@ export const rec = (ctx, extra) => ({ at: ctx.now, by: ctx.me, ...(ctx.primary ?
 const legacyRec = (ctx, at) => ({ at: at || 0, by: ctx.me, ...(ctx.primary ? { pri: 1 } : { base: 0 }) })
 const sameRec = (a, b) => !!a && !!b && a.at === b.at && a.by === b.by && !!a.del === !!b.del
 const json = v => JSON.stringify(v ?? null)
+// a promise or the time limit, whichever comes first (the timer doesn't outlive it)
+const settle = (p, ms) => { let t; return Promise.race([p, new Promise(r => { t = setTimeout(r, ms) })]).finally(() => clearTimeout(t)) }
 // a short fingerprint of a text (FNV-1a, two lanes): was this exact file already sent?
 const textHash = t => { let a = 0x811c9dc5, b = 0x01000193; for (let i = 0; i < t.length; i++) { const c = t.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822519) } return (a >>> 0).toString(16) + (b >>> 0).toString(16) + t.length }
 
@@ -332,7 +334,8 @@ export function dropboxClient({ http, appKey: key, getRefresh, setRefresh }) {
       const r = await content('files/upload', { path, mode: 'overwrite', mute: true, autorename: false }, { body: text })
       if (r.status !== 200) throw friendly(r.status, r.text)
     },
-    // a local file, in pieces when it's large (Dropbox takes at most 150 MB in one request)
+    // a local file, in pieces when it's large (Dropbox takes at most 150 MB in one request);
+    // progress is called after each piece (throwing stops the upload)
     async upload(path, ref, size, progress) {
       const commit = { path, mode: 'overwrite', mute: true, autorename: false }
       if (size <= CHUNK) {
@@ -344,6 +347,7 @@ export function dropboxClient({ http, appKey: key, getRefresh, setRefresh }) {
       if (r.status !== 200) throw friendly(r.status, r.text)
       const session = JSON.parse(r.text).session_id
       let offset = CHUNK
+      progress?.(offset / size)
       while (size - offset > CHUNK) {
         r = await content('files/upload_session/append_v2', { cursor: { session_id: session, offset }, close: false }, { bodyFile: { ref, offset, length: CHUNK } })
         if (r.status !== 200) throw friendly(r.status, r.text)
@@ -375,7 +379,7 @@ export function dropboxClient({ http, appKey: key, getRefresh, setRefresh }) {
 //  describe(entry) → true if it set or changed entry.hash/storedName/size (hash kept on the entry)
 //  ownStats()                             this device's stats.json, books keyed by hash
 //  bookRef(entry), coverRef(entry)        local file refs for uploads (coverRef: null if none)
-//  tempRef(name)                          a temporary file to download into
+//  tempRef(name), dropTemp(tempRef)       a temporary file to download into; deleting one (never throws)
 //  placeBook(tempRef, name, hash)         checks the hash, stores the book, returns its path
 //  addEntry(path, fields) / removeEntry(entry) / writeCover(entry, tempRef)
 //  isOpen(entry), setGoals(goals), emit(event), http
@@ -388,8 +392,12 @@ export function createSync(host) {
   // uploads that failed: key → { at, error, count }; filesPaused holds back all of them
   const failedFiles = new Map()
   let filesPaused = null // { at, until, error }
-  // the user turned sync off while a sync ran: it stops before writing anything more
-  const turnedOff = () => !host.state().connected
+  let retryTimer = null // a sync when the first of those waits ends
+  // The user turned sync off while a sync ran: it stops before writing anything more. Connect
+  // and Disconnect each start a new session, so a sync from before (still in a long request when
+  // Disconnect stopped waiting for it) never goes on under the next connection: it starts over.
+  let session = 0, runSession = 0
+  const turnedOff = () => !host.state().connected || runSession !== session
   const stillOn = () => { if (turnedOff()) throw new SyncError('Sync was turned off', { kind: 'off' }) }
   // removals waiting for the user: { id, key, list (hashes), books, devices, approved }
   let held = null, questions = 0
@@ -407,6 +415,23 @@ export function createSync(host) {
   }
   const emitStatus = () => host.emit({ type: 'status', status: status() })
   const ctx = () => ({ now: host.now(), me: host.me(), primary: !!host.primary(), base: host.state().primarySeen ?? 0, platform: host.platform })
+
+  // This device's file in Dropbox, written when its content changed (force: also when it didn't,
+  // to wake the other devices). One write at a time, each built when it starts, so the last one
+  // to land is the newest.
+  let viewWrite = Promise.resolve()
+  const pushView = force => (viewWrite = viewWrite.catch(() => {}).then(async () => {
+    stillOn()
+    const st = host.state()
+    const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
+    const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
+    if (force || body !== st.lastPushed) {
+      await client.writeText(`${DEVICES}/${host.me()}.json`, JSON.stringify(view))
+      st.lastPushed = body
+    }
+    st.lastSync = host.now()
+    st.devices = { ...st.devices, [host.me()]: { ...view.device, writtenAt: view.writtenAt } }
+  }))
 
   async function syncOnce() {
     const st = host.state()
@@ -467,23 +492,12 @@ export function createSync(host) {
       if (merged.goals.by !== host.me()) { await host.setGoals(merged.goals.v); host.emit({ type: 'goals' }) }
     }
 
-    // ----- send what this device has. The device file goes first, so positions and notes never
+    // ----- send what this device has. The device file goes first, so positions and notes don't
     // wait behind a long book upload (a slow connection): the other devices download a book only
-    // once it's in the folder. A device woken by that file may sync before a new book or cover
-    // is there, so once one has gone up the file is written again, which wakes them again (and
-    // takes along what changed during the uploads). A book or cover that couldn't be sent is
+    // once it's in the folder. What changes during the uploads goes beside them (run()). A device
+    // woken by that file may sync before a new book or cover is there, so once one has gone up
+    // the file is written again, which wakes them again. A book or cover that couldn't be sent is
     // returned, for run() to report.
-    const pushView = async force => {
-      stillOn()
-      const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
-      const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
-      if (force || body !== st.lastPushed) {
-        await client.writeText(`${DEVICES}/${host.me()}.json`, JSON.stringify(view))
-        st.lastPushed = body
-      }
-      st.lastSync = host.now()
-      st.devices = { ...st.devices, [host.me()]: { ...view.device, writtenAt: view.writtenAt } }
-    }
     await pushView(false)
     await host.saveState()
     const sent = await uploadFiles(await host.library(), listing)
@@ -534,7 +548,8 @@ export function createSync(host) {
       busy = `Downloading ${++n} of ${want.length}…`
       emitStatus()
       const tmp = await host.tempRef(hash + m.ext)
-      if (!await client.download(`${BOOKS}/${hash}${m.ext}`, tmp) || turnedOff()) continue
+      if (!await client.download(`${BOOKS}/${hash}${m.ext}`, tmp)) continue
+      if (turnedOff()) { await host.dropTemp(tmp); break } // not added after sync was turned off
       const path = await host.placeBook(tmp, m.name || `Book${m.ext}`, hash)
       if (!path) continue
       const meta = m.meta ?? {}
@@ -703,7 +718,7 @@ export function createSync(host) {
     const out = { error: null, uploaded: 0 }
     if (filesPaused && host.now() >= filesPaused.at && host.now() < filesPaused.until) { out.error = filesPaused.error; return out }
     filesPaused = null
-    const attempt = async (key, label, fn, { removing } = {}) => {
+    const attempt = async (key, what, fn, { removing } = {}) => {
       stillOn()
       const failed = waiting(key)
       if (failed) { out.error ??= failed.error; return }
@@ -711,12 +726,14 @@ export function createSync(host) {
         await fn()
         failedFiles.delete(key)
       } catch (e) {
+        stillOn() // turned off meanwhile (Disconnect also signs out): not this file's failure
         if (e?.kind === 'auth' || e?.kind === 'off') throw e
-        console.warn('sync: file not sent', label, e)
+        console.warn('sync: file not sent', what, e)
         const own = e?.local || e?.kind === 'path'
-        const why = e?.local ? 'its file couldn’t be read' : own ? 'Dropbox didn’t take it' : String(e?.message ?? e).replace(/\.?$/, '')
+        const why = e?.local ? 'Its file couldn’t be read' : own ? 'Dropbox refused it'
+          : String(e?.message ?? e).replace(/\.?$/, '') || 'Something went wrong'
         const error = e?.kind === 'full' || e?.kind === 'later' ? e
-          : new SyncError(`“${label}” ${removing ? 'wasn’t removed from Dropbox' : 'wasn’t sent'}: ${why}. It’s tried again in a few minutes.`, { kind: 'file', cause: e })
+          : new SyncError(`${what} ${removing ? 'wasn’t removed from Dropbox' : 'wasn’t sent'}. ${why}. It’s tried again in a few minutes.`, { kind: 'file', cause: e })
         failedFiles.set(key, { at: host.now(), error, count: (failedFiles.get(key)?.count ?? 0) + 1 })
         out.error ??= error
         if (!own) {
@@ -740,7 +757,7 @@ export function createSync(host) {
     const covers = st.covers ??= {}
     for (const [hash, x] of Object.entries(st.removed ?? {})) {
       if (x.life?.by !== host.me() || x.gone) continue
-      await attempt(`rm:${hash}`, x.name ?? 'A removed book', async () => {
+      await attempt(`rm:${hash}`, x.name ? `“${x.name}”` : 'A book', async () => {
         await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
         if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
         x.gone = true
@@ -752,7 +769,7 @@ export function createSync(host) {
       if (!e.hash || !e.customCover || r.by !== host.me()) continue
       const name = coverName(e.hash, r)
       if (covers[e.hash] === name) continue
-      await attempt(`cover:${name}`, `The cover of ${e.title ?? e.storedName}`, async () => {
+      await attempt(`cover:${name}`, `The cover of “${e.title ?? e.storedName}”`, async () => {
         const ref = await local(() => host.coverRef(e))
         if (!ref) return
         await client.upload(`${COVERS}/${name}`, ref.ref, ref.size)
@@ -771,12 +788,13 @@ export function createSync(host) {
     const todo = all.filter(e => !waiting(key(e)))
     let n = 0
     for (const e of todo) {
-      await attempt(key(e), e.title ?? e.storedName, async () => {
+      await attempt(key(e), `“${e.title ?? e.storedName}”`, async () => {
         const ref = await local(() => host.bookRef(e))
         if (!ref) return
         busy = `Uploading ${++n} of ${todo.length}…`
         emitStatus()
-        await client.upload(`${BOOKS}/${e.hash}${extOf(e.storedName)}`, ref, e.size)
+        // turned off meanwhile: it stops after the piece on its way
+        await client.upload(`${BOOKS}/${e.hash}${extOf(e.storedName)}`, ref, e.size, stillOn)
         listing.add(e.hash + extOf(e.storedName))
         out.uploaded++
       })
@@ -784,7 +802,13 @@ export function createSync(host) {
   }
 
   async function run() {
-    if (running) { again = true; return running }
+    if (running) {
+      again = true
+      // the sync running may be in a long upload: what changed here (the page just read, a new
+      // note) goes now, beside it, and the window hidden or closing doesn't wait for the upload
+      pushView(false).catch(() => {})
+      return running
+    }
     running = (async () => {
       emitStatus()
       try {
@@ -792,7 +816,16 @@ export function createSync(host) {
         // so the runs asked for meanwhile (a change, an answered removal question; on desktop this
         // device's own file write wakes the long-poll) go at once without sending it again.
         let unsent = null
-        do { again = false; unsent = await syncOnce() } while (again && !stopped)
+        do {
+          again = false
+          runSession = session
+          try { unsent = await syncOnce() } catch (e) {
+            // disconnected and connected again while it ran: it starts over on the new connection
+            if (turnedOff() && host.state().connected && !stopped) { again = true; continue }
+            throw e
+          }
+        } while (again && !stopped)
+        if (turnedOff()) unsent = null // turned off as it ended: nothing to report
         lastError = unsent ? String(unsent.message ?? unsent) : null
         lastErrorKind = unsent ? unsent.kind ?? 'network' : null
       } catch (e) {
@@ -808,10 +841,25 @@ export function createSync(host) {
       } finally {
         running = null
         busy = ''
+        retryLater()
         emitStatus()
       }
     })()
     return running
+  }
+  // A book or cover waiting after a failure goes as soon as its wait ends, not at the poll after
+  // (polls come every FILE_RETRY too, so one usually comes just before the wait ends)
+  function retryLater() {
+    clearTimeout(retryTimer)
+    retryTimer = null
+    if (stopped || !host.state().connected) return
+    const now = host.now()
+    const ends = [...failedFiles.values()].map(f => f.at + FILE_RETRY)
+    if (filesPaused) ends.push(filesPaused.until)
+    const next = Math.min(...ends.filter(t => t > now))
+    if (!Number.isFinite(next)) return
+    retryTimer = setTimeout(() => { retryTimer = null; if (host.state().connected) run() }, Math.min(next - now, FILE_RETRY) + 1000)
+    retryTimer.unref?.()
   }
 
   const engine = {
@@ -837,7 +885,7 @@ export function createSync(host) {
       if (!host.state().connected) return Promise.resolve()
       clearTimeout(pushTimer)
       const p = run()
-      return wait ? Promise.race([p, new Promise(r => setTimeout(r, wait))]) : p
+      return wait ? settle(p, wait) : p
     },
     start() {
       stopped = false
@@ -846,7 +894,7 @@ export function createSync(host) {
       pullTimer.unref?.() // Node (tests): never what keeps the process running
       if (host.state().connected) run()
     },
-    stop() { stopped = true; clearInterval(pullTimer); clearTimeout(pushTimer) },
+    stop() { stopped = true; clearInterval(pullTimer); clearTimeout(pushTimer); clearTimeout(retryTimer) },
     // The user's answer about removals another device made. `id` names the question answered:
     // an answer to one that was replaced (more books removed meanwhile) or already answered
     // changes nothing. Without an id it answers the question open now.
@@ -867,33 +915,40 @@ export function createSync(host) {
     async connect({ code, verifier, redirectUri }) {
       await client.exchange({ code, verifier, redirectUri })
       const st = host.state()
+      session++ // a sync from before this connection starts over on it (run)
       st.connected = true
       held = null
+      failedFiles.clear(); filesPaused = null
       delete st.cursor
       delete st.lastPushed
       await host.saveState()
       run()
     },
     async disconnect({ removeDeviceFile } = {}) {
-      const st = host.state()
-      // a sync still running stops before it writes anything more (turnedOff); one write already
-      // on its way gets a moment to land, so the device file removed below stays removed
+      const st = host.state(), was = st.connected
+      // Off first, and saved before anything else, so a step below that fails doesn't turn sync
+      // back on at the next start. If this save fails, nothing has changed: sync stays on.
       st.connected = false
-      clearTimeout(pushTimer)
-      if (running) await Promise.race([running, new Promise(r => setTimeout(r, 10e3))])
-      failedFiles.clear(); filesPaused = null
-      if (removeDeviceFile) await client.remove(`${DEVICES}/${host.me()}.json`).catch(() => {})
-      await client.revoke()
-      await host.setRefresh(null)
-      st.connected = false
-      held = null // a question still open is asked again after connecting, if it still applies
-      for (const k of ['cursor', 'lastPushed', 'lastSync', 'space', 'spaceAt', 'covers', 'others']) delete st[k]
-      await host.saveState()
-      const cache = await host.cache()
-      cache.files = {}; cache.revs = {}
-      await host.saveCache()
-      host.emit({ type: 'stats' })
-      emitStatus()
+      try {
+        try { await host.saveState() } catch (e) { st.connected = was; throw e }
+        // A sync still running stops before it writes anything more (turnedOff), and never goes
+        // on under a later connection (session); one write already on its way gets a moment to
+        // land, so the device file removed below stays removed
+        session++
+        clearTimeout(pushTimer); clearTimeout(retryTimer)
+        if (running) await settle(running, 10e3)
+        failedFiles.clear(); filesPaused = null
+        if (removeDeviceFile) await client.remove(`${DEVICES}/${host.me()}.json`).catch(() => {})
+        await client.revoke()
+        await host.setRefresh(null)
+        held = null // a question still open is asked again after connecting, if it still applies
+        for (const k of ['cursor', 'lastPushed', 'lastSync', 'space', 'spaceAt', 'covers', 'others']) delete st[k]
+        await host.saveState()
+        const cache = await host.cache()
+        cache.files = {}; cache.revs = {}
+        await host.saveCache()
+        host.emit({ type: 'stats' })
+      } finally { emitStatus() } // also when a step failed: the window shows what's so
     },
     // waits for a change in Dropbox (desktop: while the app runs)
     async waitForChange(timeout) {

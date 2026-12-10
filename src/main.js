@@ -1517,9 +1517,15 @@ async function dropboxHttp({ url, headers = {}, body, bodyFile, saveTo, timeout 
       await fs.mkdir(path.dirname(saveTo), { recursive: true })
       const out = await fs.open(saveTo, 'w')
       try {
-        for await (const chunk of res.body) { alive(); await out.write(chunk) }
-        await out.sync()
-      } finally { await out.close() }
+        try {
+          for await (const chunk of res.body) { alive(); await out.write(chunk) }
+          await out.sync()
+        } finally { await out.close() }
+      } catch (e) {
+        // a download cut short doesn't stay behind: each try gets a new temp file (as on Android)
+        await fs.rm(saveTo, { force: true }).catch(() => {})
+        throw e
+      }
       return { status: res.status, headers: hdrs, text: '' }
     }
     const buf = Buffer.from(await res.arrayBuffer())
@@ -1586,6 +1592,7 @@ const syncHost = {
     await fs.mkdir(SYNC_TMP, { recursive: true })
     return path.join(SYNC_TMP, `${crypto.randomBytes(6).toString('hex')}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`)
   },
+  dropTemp: tmp => fs.rm(tmp, { force: true }).catch(() => {}),
   placeBook: (tmp, name, hash) => storeDownloaded(tmp, name, hash),
   async addEntry(file, fields) {
     const id = bookId(file)
