@@ -418,15 +418,18 @@ export function createSync(host) {
 
   // This device's file in Dropbox, written when its content changed (force: also when it didn't,
   // to wake the other devices). One write at a time, each built when it starts, so the last one
-  // to land is the newest.
+  // to land is the newest. One that lands after sync was turned off notes nothing: Disconnect
+  // cleared these, or a new connection writes its own.
   let viewWrite = Promise.resolve()
   const pushView = force => (viewWrite = viewWrite.catch(() => {}).then(async () => {
     stillOn()
     const st = host.state()
     const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
+    stillOn()
     const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
     if (force || body !== st.lastPushed) {
       await client.writeText(`${DEVICES}/${host.me()}.json`, JSON.stringify(view))
+      stillOn()
       st.lastPushed = body
     }
     st.lastSync = host.now()
@@ -501,9 +504,13 @@ export function createSync(host) {
     await pushView(false)
     await host.saveState()
     const sent = await uploadFiles(await host.library(), listing)
+    // a cover or removal sent stays noted even if what follows fails (the connection lost)
+    if (sent.dirty) await host.saveState()
     await pushView(sent.uploaded > 0)
     if (!st.space || host.now() - (st.spaceAt ?? 0) > 3600e3) {
-      st.space = await client.space().catch(() => st.space ?? null)
+      const space = await client.space().catch(() => st.space ?? null)
+      stillOn() // Disconnect cleared it meanwhile, or another account is connected now
+      st.space = space
       st.spaceAt = host.now()
     }
     stillOn()
@@ -531,50 +538,69 @@ export function createSync(host) {
       dirty ||= p.dirty
       if (p.visible) changed.add(e.id)
       if (p.moved) moved.push(p.moved)
-      if (p.coverDue) coversDue.push([e, m.cover.v, p.coverWas])
+      if (p.coverDue) coversDue.push([e, m.cover, p.coverWas])
     }
-    // covers the user chose on another device
-    for (const [e, name, was] of coversDue) {
-      if (turnedOff()) break // disconnected meanwhile: syncOnce stops after
-      if (await fetchCover(e, name, was)) changed.add(e.id)
+    // The window is told what changed also when a step below fails (a download cut off): it
+    // takes the open book's notes again, so its next save of them doesn't delete those that came
+    try {
+      // covers the user chose on another device. Those not fetched (sync turned off meanwhile, a
+      // download that failed) keep their old record, so the next sync fetches them.
+      let next = 0
+      try {
+        // disconnected meanwhile: syncOnce stops after
+        for (; next < coversDue.length && !turnedOff(); next++) {
+          const [e, r, was] = coversDue[next]
+          if (await fetchCover(e, r, was)) changed.add(e.id)
+        }
+      } finally { for (const [e, r, was] of coversDue.slice(next)) keepCover(e, r, was) }
+      if (dirty) await host.saveLibrary()
+      if (!turnedOff()) await applyRemovals(removals, lib)
+      // books another device added: downloaded one at a time
+      const want = Object.entries(merged.books).filter(([hash, m]) => !m.del && m.meta && !byHash.has(hash) && listing.has(hash + m.ext))
+      let n = 0
+      for (const [hash, m] of want) {
+        if (turnedOff()) break
+        busy = `Downloading ${++n} of ${want.length}…`
+        emitStatus()
+        const tmp = await host.tempRef(hash + m.ext)
+        if (!await client.download(`${BOOKS}/${hash}${m.ext}`, tmp)) continue
+        if (turnedOff()) { await host.dropTemp(tmp); break } // not added after sync was turned off
+        const path = await host.placeBook(tmp, m.name || `Book${m.ext}`, hash)
+        if (!path) continue
+        const meta = m.meta ?? {}
+        const e = await host.addEntry(path, {
+          hash, title: meta.title, author: meta.author, format: meta.format, length: meta.length, spineColor: meta.spineColor,
+          added: m.life.at, lastOpened: m.lastOpened ?? null, sync: { life: m.life }, annotations: [], bookmarks: [],
+        })
+        if (!e) continue
+        changed.add(e.id)
+        if (st.removed?.[hash]) delete st.removed[hash]
+        const p = patchEntry(e, m)
+        if (p.coverDue) await fetchCover(e, m.cover, p.coverWas)
+        await host.saveLibrary()
+      }
+    } finally {
+      busy = ''
+      if (changed.size || moved.length) host.emit({ type: 'library', changed: [...changed], moved })
     }
-    if (dirty) await host.saveLibrary()
-    if (!turnedOff()) await applyRemovals(removals, lib)
-    // books another device added: downloaded one at a time
-    const want = Object.entries(merged.books).filter(([hash, m]) => !m.del && m.meta && !byHash.has(hash) && listing.has(hash + m.ext))
-    let n = 0
-    for (const [hash, m] of want) {
-      if (turnedOff()) break
-      busy = `Downloading ${++n} of ${want.length}…`
-      emitStatus()
-      const tmp = await host.tempRef(hash + m.ext)
-      if (!await client.download(`${BOOKS}/${hash}${m.ext}`, tmp)) continue
-      if (turnedOff()) { await host.dropTemp(tmp); break } // not added after sync was turned off
-      const path = await host.placeBook(tmp, m.name || `Book${m.ext}`, hash)
-      if (!path) continue
-      const meta = m.meta ?? {}
-      const e = await host.addEntry(path, {
-        hash, title: meta.title, author: meta.author, format: meta.format, length: meta.length, spineColor: meta.spineColor,
-        added: m.life.at, lastOpened: m.lastOpened ?? null, sync: { life: m.life }, annotations: [], bookmarks: [],
-      })
-      if (!e) continue
-      const p = patchEntry(e, m)
-      if (p.coverDue) await fetchCover(e, m.cover.v, p.coverWas)
-      if (st.removed?.[hash]) delete st.removed[hash]
-      changed.add(e.id)
-      await host.saveLibrary()
-    }
-    busy = ''
-    if (changed.size || moved.length) host.emit({ type: 'library', changed: [...changed], moved })
   }
 
-  // A cover chosen on another device. Not there (yet): the entry keeps its old record, so the
-  // next sync tries again.
-  async function fetchCover(e, name, was) {
-    const tmp = await host.tempRef('cover.jpg')
-    if (await client.download(`${COVERS}/${name}`, tmp)) { await host.writeCover(e, tmp); return true }
+  // A cover chosen on another device (r: its record). One not fetched (not there yet, a download
+  // that failed) leaves the entry its old record, so the next sync tries again.
+  async function fetchCover(e, r, was) {
+    let tmp = null, ok = false
+    try {
+      tmp = await host.tempRef('cover.jpg')
+      if (await client.download(`${COVERS}/${r.v}`, tmp)) { await host.writeCover(e, tmp); ok = true }
+    } finally {
+      if (!ok) { keepCover(e, r, was); if (tmp) await host.dropTemp(tmp) }
+    }
+    return ok
+  }
+  // unless the cover was changed here meanwhile
+  function keepCover(e, r, was) {
+    if (!sameRec(e.sync?.cover, r)) return
     if (was) e.sync.cover = was; else delete e.sync.cover
-    return false
   }
 
   // A merged book's values put into its local entry. dirty: a record changed (save the
@@ -708,14 +734,14 @@ export function createSync(host) {
   // Dropbox refuses) waits FILE_RETRY and the others go on. Any other failure (a timeout, no
   // connection, a full Dropbox, "wait") stops the uploads and holds them all back as long: the
   // device file went before them, so a timeout on one file is reported as that file's ('file');
-  // a full Dropbox or "wait" keeps its own kind. Returns the first error (for run() to report)
-  // and how many files went up.
+  // a full Dropbox or "wait" keeps its own kind. Returns the first error (for run() to report),
+  // how many files went up, and dirty: the sync state changed (a cover or removal sent).
   const waiting = key => {
     const f = failedFiles.get(key)
     return f && host.now() >= f.at && host.now() - f.at < FILE_RETRY ? f : null // a clock set back doesn't keep it
   }
   async function uploadFiles(lib, listing) {
-    const out = { error: null, uploaded: 0 }
+    const out = { error: null, uploaded: 0, dirty: false }
     if (filesPaused && host.now() >= filesPaused.at && host.now() < filesPaused.until) { out.error = filesPaused.error; return out }
     filesPaused = null
     const attempt = async (key, what, fn, { removing } = {}) => {
@@ -755,20 +781,30 @@ export function createSync(host) {
   async function sendFiles(lib, listing, attempt, out) {
     const st = host.state()
     const covers = st.covers ??= {}
-    for (const [hash, x] of Object.entries(st.removed ?? {})) {
-      if (x.life?.by !== host.me() || x.gone) continue
-      await attempt(`rm:${hash}`, x.name ? `“${x.name}”` : 'A book', async () => {
-        await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
-        if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
-        x.gone = true
-      }, { removing: true })
-    }
+    const removals = Object.entries(st.removed ?? {}).filter(([, x]) => x.life?.by === host.me() && !x.gone)
+    const coversToSend = []
     for (const e of Object.values(lib.books)) {
       // a cover chosen before sync has no record yet: the one deviceView announces it under
       const r = e.sync?.cover ?? legacyRec(ctx())
       if (!e.hash || !e.customCover || r.by !== host.me()) continue
       const name = coverName(e.hash, r)
-      if (covers[e.hash] === name) continue
+      if (covers[e.hash] !== name) coversToSend.push([e, name])
+    }
+    const key = e => `book:${e.hash}${extOf(e.storedName)}`
+    const all = Object.values(lib.books).filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
+    // The failure of a file there's nothing left to send for (a book removed, a cover chosen
+    // again, a book another device sent) is forgotten: no sync starts for it (retryLater)
+    const due = new Set([...removals.map(([hash]) => `rm:${hash}`), ...coversToSend.map(([, name]) => `cover:${name}`), ...all.map(key)])
+    for (const k of failedFiles.keys()) if (!due.has(k)) failedFiles.delete(k)
+    for (const [hash, x] of removals) {
+      await attempt(`rm:${hash}`, x.name ? `“${x.name}”` : 'A book', async () => {
+        await client.remove(`${BOOKS}/${hash}${x.ext ?? ''}`)
+        if (covers[hash]) { await client.remove(`${COVERS}/${covers[hash]}`).catch(() => {}); delete covers[hash] }
+        x.gone = true
+        out.dirty = true
+      }, { removing: true })
+    }
+    for (const [e, name] of coversToSend) {
       await attempt(`cover:${name}`, `The cover of “${e.title ?? e.storedName}”`, async () => {
         const ref = await local(() => host.coverRef(e))
         if (!ref) return
@@ -776,13 +812,11 @@ export function createSync(host) {
         if (covers[e.hash]) await client.remove(`${COVERS}/${covers[e.hash]}`).catch(() => {})
         covers[e.hash] = name
         out.uploaded++
+        out.dirty = true
       })
     }
-    const key = e => `book:${e.hash}${extOf(e.storedName)}`
     const fails = e => failedFiles.get(key(e))?.count ?? 0
-    const all = Object.values(lib.books)
-      .filter(e => e.hash && e.storedName && !listing.has(e.hash + extOf(e.storedName)) && !e.missing)
-      .sort((a, b) => fails(a) - fails(b) || (a.size ?? 0) - (b.size ?? 0))
+    all.sort((a, b) => fails(a) - fails(b) || (a.size ?? 0) - (b.size ?? 0))
     // those waiting after a failure aren't counted in "Uploading n of m"
     for (const e of all) if (waiting(key(e))) out.error ??= waiting(key(e)).error
     const todo = all.filter(e => !waiting(key(e)))
@@ -932,11 +966,12 @@ export function createSync(host) {
       try {
         try { await host.saveState() } catch (e) { st.connected = was; throw e }
         // A sync still running stops before it writes anything more (turnedOff), and never goes
-        // on under a later connection (session); one write already on its way gets a moment to
-        // land, so the device file removed below stays removed
+        // on under a later connection (session); a write already on its way (also the device
+        // file written beside an upload, run) gets a moment to land, so the device file removed
+        // below stays removed
         session++
         clearTimeout(pushTimer); clearTimeout(retryTimer)
-        if (running) await settle(running, 10e3)
+        await settle(Promise.allSettled([running, viewWrite]), 10e3)
         failedFiles.clear(); filesPaused = null
         if (removeDeviceFile) await client.remove(`${DEVICES}/${host.me()}.json`).catch(() => {})
         await client.revoke()

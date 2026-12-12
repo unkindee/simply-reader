@@ -629,6 +629,88 @@ test('a book that failed goes again as soon as its wait ends, not at the poll af
   assert.ok(pc.byTitle('Iota'))
 })
 
+test('a cover whose download failed comes at the next sync, also over a cover the book had', async () => {
+  await tab.sync(); await pc.sync()
+  const pb = pc.addBook('Hazel.epub', 'hazel contents')
+  const choose = text => {
+    fs.writeFileSync(path.join(pc.dir, 'covers', pb.id + '.jpg'), text)
+    tick(); pc.upsert(pb.id, { customCover: true, cover: `app://reader/__covers/${pb.id}.jpg?v=${clock}` })
+  }
+  choose('FIRSTJPEG')
+  await pc.sync(); await tab.sync()
+  const shown = () => fs.readFileSync(path.join(tab.dir, 'covers', tab.byTitle('Hazel').id + '.jpg'), 'utf8')
+  assert.equal(shown(), 'FIRSTJPEG')
+  choose('SECONDJPEG')
+  await pc.sync()
+  const handle = dropbox.handle
+  dropbox.handle = req => /files\/download/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/covers/')
+    ? Promise.reject(new Error('net::ERR_CONNECTION_RESET')) : handle(req)
+  try { tick(); await tab.engine.now() } finally { dropbox.handle = handle }
+  assert.match(tab.engine.status().error ?? '', /ERR_CONNECTION_RESET/)
+  assert.equal(shown(), 'FIRSTJPEG')
+  await tab.sync()
+  assert.equal(shown(), 'SECONDJPEG', 'it came at the next sync')
+})
+
+test('the window is told what a sync brought also when a download after it fails', async () => {
+  await tab.sync(); await pc.sync()
+  const pi = pc.addBook('Ivy.epub', 'ivy contents')
+  await pc.sync(); await tab.sync()
+  tick(); pc.upsert(pi.id, { annotations: [{ value: 'epubcfi(/6/2!/4/2,/1:0,/1:3)', color: 'yellow', text: 'ivy note', created: clock, fraction: 0.1 }] })
+  pc.addBook('Juniper.epub', 'juniper contents')
+  await pc.sync()
+  const handle = dropbox.handle
+  dropbox.handle = req => /files\/download/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/books/')
+    ? Promise.reject(new Error('net::ERR_CONNECTION_RESET')) : handle(req)
+  tab.events.length = 0
+  try { tick(); await tab.engine.now() } finally { dropbox.handle = handle }
+  assert.match(tab.engine.status().error ?? '', /ERR_CONNECTION_RESET/)
+  const ti = tab.byTitle('Ivy')
+  assert.deepEqual(ti.annotations.map(a => a.text), ['ivy note'])
+  // told, the window takes the open book's notes again, so its next save of them keeps this one
+  assert.ok(tab.events.some(e => e.type === 'library' && e.changed.includes(ti.id)), 'the window is told')
+  await tab.sync()
+  assert.ok(tab.byTitle('Juniper'))
+})
+
+test('a cover that went up stays noted when the device file can’t be written after it', async () => {
+  await tab.sync(); await pc.sync()
+  const tl = tab.addBook('Laurel.epub', 'laurel contents')
+  await tab.sync()
+  fs.writeFileSync(path.join(tab.dir, 'covers', tl.id + '.jpg'), 'LAURELJPEG')
+  tick(); tab.upsert(tl.id, { customCover: true, cover: `app://reader/__covers/${tl.id}.jpg?v=${clock}` })
+  const handle = dropbox.handle, { saveState } = tab.host
+  let writes = 0, saved = null
+  dropbox.handle = req => /files\/upload/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/devices/') && ++writes === 2
+    ? Promise.reject(new Error('net::ERR_INTERNET_DISCONNECTED')) : handle(req)
+  tab.host.saveState = async () => { saved = structuredClone(tab.state) }
+  try { tick(); await tab.engine.now() } finally { Object.assign(tab.host, { saveState }); dropbox.handle = handle }
+  assert.equal(writes, 2, 'the device file went before the cover; writing it again after failed')
+  assert.match(tab.engine.status().error ?? '', /ERR_INTERNET_DISCONNECTED/)
+  assert.ok(saved?.covers?.[tl.hash], 'what went up is saved: not sent again after a restart')
+  await tab.sync()
+})
+
+test('a book that couldn’t be sent and was then removed starts no sync of its own', async () => {
+  await tab.sync()
+  const { bookRef, library } = tab.host
+  tab.host.bookRef = async e => { if (e.title === 'Maple') throw new Error('EBUSY: resource busy or locked'); return bookRef(e) }
+  let syncs = 0
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    const b = tab.addBook('Maple.epub', 'maple contents')
+    tick(); await tab.engine.now()
+    assert.equal(tab.engine.status().errorKind, 'file')
+    tab.remove(b.id)
+    tick(); await tab.engine.now()
+    assert.equal(tab.engine.status().error, null)
+    tab.host.library = async () => { syncs++; return library() }
+    tick(RETRY); mock.timers.tick(RETRY + 1000) // five minutes later
+    await until(() => !tab.engine.status().syncing)
+  } finally { mock.timers.reset(); Object.assign(tab.host, { bookRef, library }) }
+  assert.equal(syncs, 0, 'its failure was forgotten with it')
+})
+
 // last: they disconnect the tablet
 test('disconnecting while a book uploads: the removed device file stays removed', async () => {
   await tab.sync(); await pc.sync()
@@ -750,4 +832,71 @@ test('a disconnect that can’t be saved keeps sync on; one that fails after tha
   assert.equal(saved?.connected, false, 'off was saved first: still off at the next start')
   assert.equal(tab.engine.status().connected, false)
   assert.equal(tab.events.filter(e => e.type === 'status').pop()?.status.connected, false, 'the window is told')
+})
+
+test('disconnecting while the device file is written beside an upload: it stays removed', async () => {
+  await tab.connect()
+  await tab.sync(); await pc.sync()
+  const handle = dropbox.handle
+  let releaseBook, releaseWrite, bookStarted, writeStarted, inUpload = false
+  const bookHold = new Promise(r => { releaseBook = r }), writeHold = new Promise(r => { releaseWrite = r })
+  const uploading = new Promise(r => { bookStarted = r }), writing = new Promise(r => { writeStarted = r })
+  dropbox.handle = async req => {
+    if (/files\/upload/.test(req.url) && String(req.body ?? '').includes('olive contents')) {
+      inUpload = true; bookStarted(); await bookHold
+      throw new Error('net::ERR_CONNECTION_RESET') // the sync ends with it, before the page's write
+    }
+    if (/files\/upload/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/devices/') && inUpload) { writeStarted(); await writeHold }
+    return handle(req)
+  }
+  let run, off
+  try {
+    tab.addBook('Olive.epub', 'olive contents')
+    tick(); run = tab.engine.now()
+    await uploading
+    tab.read(tab.byTitle('Olive').id, 0.3)
+    tab.engine.now() // the window hidden: the page goes at once, beside the upload
+    await writing
+    off = tab.engine.disconnect({ removeDeviceFile: true })
+    releaseBook()
+    await Promise.race([off, new Promise(r => setTimeout(r, 300))]) // the sync has stopped by now
+    releaseWrite()
+    await off
+  } finally { releaseBook(); releaseWrite(); dropbox.handle = handle }
+  await run
+  assert.equal(fs.existsSync(deviceFile(tab)), false, 'not written again after it was removed')
+  assert.equal(tab.state.lastPushed, undefined)
+  assert.equal(tab.state.lastSync, undefined)
+  assert.equal(tab.engine.status().error, null)
+})
+
+test('covers a disconnect kept from being fetched come after connecting again', async () => {
+  await tab.connect()
+  await tab.sync(); await pc.sync()
+  const books = [pc.addBook('Rowan.epub', 'rowan contents'), pc.addBook('Willow.epub', 'willow contents')]
+  const choose = text => {
+    tick()
+    for (const b of books) {
+      fs.writeFileSync(path.join(pc.dir, 'covers', b.id + '.jpg'), text)
+      pc.upsert(b.id, { customCover: true, cover: `app://reader/__covers/${b.id}.jpg?v=${clock}` })
+    }
+  }
+  choose('OLDJPEG')
+  await pc.sync(); await tab.sync()
+  choose('NEWJPEG')
+  await pc.sync()
+  const handle = dropbox.handle
+  let off
+  dropbox.handle = async req => {
+    if (/files\/download/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/covers/') && !off) {
+      off = tab.engine.disconnect() // the user clicks Disconnect meanwhile
+      await new Promise(r => setTimeout(r, 50))
+    }
+    return handle(req)
+  }
+  try { tick(); await tab.engine.now(); await off } finally { dropbox.handle = handle }
+  assert.ok(off, 'a cover was downloading')
+  await tab.connect()
+  const shown = t => fs.readFileSync(path.join(tab.dir, 'covers', tab.byTitle(t).id + '.jpg'), 'utf8')
+  assert.deepEqual([shown('Rowan'), shown('Willow')], ['NEWJPEG', 'NEWJPEG'])
 })
