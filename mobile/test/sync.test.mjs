@@ -900,3 +900,35 @@ test('covers a disconnect kept from being fetched come after connecting again', 
   const shown = t => fs.readFileSync(path.join(tab.dir, 'covers', tab.byTitle(t).id + '.jpg'), 'utf8')
   assert.deepEqual([shown('Rowan'), shown('Willow')], ['NEWJPEG', 'NEWJPEG'])
 })
+
+test('a device file written while a cover downloads doesn’t take the cover off elsewhere', async () => {
+  await tab.sync(); await pc.sync()
+  const pb = pc.addBook('Yew.epub', 'yew contents')
+  await pc.sync(); await tab.sync()
+  fs.writeFileSync(path.join(pc.dir, 'covers', pb.id + '.jpg'), 'YEWJPEG')
+  tick(); pc.upsert(pb.id, { customCover: true, cover: `app://reader/__covers/${pb.id}.jpg?v=${clock}` })
+  await pc.sync()
+  const handle = dropbox.handle
+  let release, held = false
+  dropbox.handle = async req => {
+    if (/files\/download/.test(req.url) && (req.headers['Dropbox-API-Arg'] ?? '').includes('/v1/covers/') && !held) {
+      held = true
+      await new Promise(r => { release = r })
+    }
+    return handle(req)
+  }
+  let during
+  try {
+    tick()
+    const run = tab.engine.now()
+    await until(() => held)
+    tab.engine.now().catch(() => {}) // focus, a page turn…: the device file goes beside it (now() returns the run held here)
+    await until(() => fs.existsSync(deviceFile(tab)) && JSON.parse(fs.readFileSync(deviceFile(tab), 'utf8')).writtenAt === clock)
+    during = JSON.parse(fs.readFileSync(deviceFile(tab), 'utf8')).books[pb.hash].cover
+    release()
+    await run
+  } finally { release?.(); dropbox.handle = handle }
+  assert.ok(during?.v, 'the cover on its way is announced with it, not as taken off')
+  assert.equal(tab.engine.status().error, null)
+  assert.equal(fs.readFileSync(path.join(tab.dir, 'covers', tab.byTitle('Yew').id + '.jpg'), 'utf8'), 'YEWJPEG')
+})

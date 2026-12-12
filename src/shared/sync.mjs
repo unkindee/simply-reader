@@ -99,7 +99,10 @@ export function stampChanges(prev, next, data, ctx) {
 const extOf = name => /\.[^./\\]+$/.exec(String(name ?? ''))?.[0]?.toLowerCase() ?? ''
 const coverName = (hash, r) => `${hash}-${r.at}.jpg`
 
-// The device file: everything this device knows, with the records that decide merges
+// The device file: everything this device knows, with the records that decide merges.
+// own.coming: covers chosen elsewhere that are downloading (hash → their record): the entry has
+// their record already but no cover yet, and announcing it without the cover would read as
+// the cover being taken off
 export function deviceView(lib, state, ctx, own) {
   const books = {}
   for (const e of Object.values(lib.books ?? {})) {
@@ -108,6 +111,7 @@ export function deviceView(lib, state, ctx, own) {
     const r = (k, at) => s[k] ?? legacyRec(ctx, at)
     const pos = s.pos ?? (e.cfi || e.fraction ? { ...legacyRec(ctx, e.lastOpened), v: posValue(e) } : null)
     const cover = r('cover')
+    const coming = own.coming?.get(e.hash)
     const notes = (k, list) => {
       const out = {}
       for (const [id, x] of Object.entries(s[k] ?? {})) if (x?.del) out[id] = x
@@ -125,7 +129,7 @@ export function deviceView(lib, state, ctx, own) {
       custom: { ...r('custom'), v: e.custom ?? null },
       coll: { ...r('coll'), v: e.collections ?? [] },
       fin: { ...r('fin'), v: e.finishedAt ?? null },
-      cover: { ...cover, v: e.customCover && e.cover ? coverName(e.hash, cover) : null },
+      cover: { ...cover, v: e.customCover && e.cover ? coverName(e.hash, cover) : sameRec(coming, cover) ? coming.v : null },
       a: notes('a', e.annotations),
       b: notes('b', e.bookmarks),
       lastOpened: e.lastOpened ?? null,
@@ -421,10 +425,12 @@ export function createSync(host) {
   // to land is the newest. One that lands after sync was turned off notes nothing: Disconnect
   // cleared these, or a new connection writes its own.
   let viewWrite = Promise.resolve()
+  // covers chosen on another device that apply is fetching (hash → record), for deviceView
+  const coming = new Map()
   const pushView = force => (viewWrite = viewWrite.catch(() => {}).then(async () => {
     stillOn()
     const st = host.state()
-    const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats() })
+    const view = deviceView(await host.library(), st, ctx(), { stats: host.ownStats(), coming })
     stillOn()
     const body = textHash(JSON.stringify({ ...view, writtenAt: 0 }))
     if (force || body !== st.lastPushed) {
@@ -538,7 +544,7 @@ export function createSync(host) {
       dirty ||= p.dirty
       if (p.visible) changed.add(e.id)
       if (p.moved) moved.push(p.moved)
-      if (p.coverDue) coversDue.push([e, m.cover, p.coverWas])
+      if (p.coverDue) { coversDue.push([e, m.cover, p.coverWas]); coming.set(e.hash, m.cover) }
     }
     // The window is told what changed also when a step below fails (a download cut off): it
     // takes the open book's notes again, so its next save of them doesn't delete those that came
@@ -552,7 +558,7 @@ export function createSync(host) {
           const [e, r, was] = coversDue[next]
           if (await fetchCover(e, r, was)) changed.add(e.id)
         }
-      } finally { for (const [e, r, was] of coversDue.slice(next)) keepCover(e, r, was) }
+      } finally { for (const [e, r, was] of coversDue.slice(next)) { coming.delete(e.hash); keepCover(e, r, was) } }
       if (dirty) await host.saveLibrary()
       if (!turnedOff()) await applyRemovals(removals, lib)
       // books another device added: downloaded one at a time
@@ -576,7 +582,7 @@ export function createSync(host) {
         changed.add(e.id)
         if (st.removed?.[hash]) delete st.removed[hash]
         const p = patchEntry(e, m)
-        if (p.coverDue) await fetchCover(e, m.cover, p.coverWas)
+        if (p.coverDue) { coming.set(e.hash, m.cover); await fetchCover(e, m.cover, p.coverWas) }
         await host.saveLibrary()
       }
     } finally {
@@ -593,6 +599,7 @@ export function createSync(host) {
       tmp = await host.tempRef('cover.jpg')
       if (await client.download(`${COVERS}/${r.v}`, tmp)) { await host.writeCover(e, tmp); ok = true }
     } finally {
+      coming.delete(e.hash)
       if (!ok) { keepCover(e, r, was); if (tmp) await host.dropTemp(tmp) }
     }
     return ok
