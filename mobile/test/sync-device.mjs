@@ -6,9 +6,10 @@ import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
 import { createSync, stampChanges, ownStatsByHash } from '../../src/shared/sync.mjs'
-import { LIBRARY_FIELDS } from '../../src/shared/rules.mjs'
+import { LIBRARY_FIELDS, ontoLatest } from '../../src/shared/rules.mjs'
 
 export const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'sr-sync-test-'))
+process.on('exit', () => { try { fs.rmSync(TMP, { recursive: true, force: true }) } catch {} })
 export let clock = 1_700_000_000_000
 export const tick = (ms = 1000) => (clock += ms)
 export const sha = b => crypto.createHash('sha256').update(b).digest('hex')
@@ -43,7 +44,7 @@ export function device(name, { primary = false, dropbox }) {
       Object.assign(e, { hash: sha(buf), storedName: path.basename(e.path), size: buf.length })
       return true
     },
-    ownStats: () => ownStatsByHash(d.stats, d.lib),
+    ownStats: () => ownStatsByHash(d.stats, d.lib), goals: () => d.goals,
     bookRef: async e => fs.existsSync(e.path) ? e.path : null,
     coverRef: async e => { const f = path.join(covers, e.id + '.jpg'); return fs.existsSync(f) ? { ref: f, size: fs.statSync(f).size } : null },
     tempRef: async n => path.join(tmp, crypto.randomBytes(4).toString('hex') + n),
@@ -69,12 +70,14 @@ export function device(name, { primary = false, dropbox }) {
   // the window's library writes, the way main's library-upsert does them
   d.upsert = (id, data) => {
     const prev = d.lib.books[id]
+    if (prev) data = ontoLatest(prev, data)
     const before = prev ? { ...prev } : null
     const e = prev ?? { id, added: clock, annotations: [], bookmarks: [] }
     for (const k of LIBRARY_FIELDS) if (k in data) e[k] = data[k]
     if (data.path) e.path = data.path
     stampChanges(before, e, data, d.engine.ctx())
     d.lib.books[id] = e
+    d.engine.changed()
     return e
   }
   d.addBook = (file, text) => {
@@ -88,7 +91,8 @@ export function device(name, { primary = false, dropbox }) {
     const cfi = `epubcfi(/6/${Math.round(fraction * 100)}!)`
     return d.upsert(id, { cfi, fraction, chapter: 'Ch', lastOpened: clock, ...(text ? { excerpt: { cfi, text } } : {}), posAt: true })
   }
-  d.remove = id => { tick(); const e = d.lib.books[id]; d.engine.noteRemoved(e); delete d.lib.books[id] }
+  d.remove = id => { tick(); const e = d.lib.books[id]; d.engine.noteRemoved(e); delete d.lib.books[id]; d.engine.changed() }
+  d.setGoals = goals => { tick(); d.goals = goals; d.engine.noteGoals(goals); d.engine.changed() }
   d.byTitle = t => Object.values(d.lib.books).find(b => b.title === t)
   d.connect = async () => { await d.engine.connect({ code: 'x', verifier: 'v' }); await d.engine.now() }
   d.sync = async () => { tick(); await d.engine.now(); assert.equal(d.engine.status().error, null, `${name}: ${d.engine.status().error}`) }

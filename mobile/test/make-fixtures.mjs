@@ -4,6 +4,7 @@
 // and hostile content that must never run: a <script>, an inline event handler and a
 // javascript: link. If any of them ran, it would set data-pwned on the app's <body>.
 // fixed.epub is a pre-paginated book with text on each page (highlights, quick turns).
+// short.epub has chapters that fit on one screen.
 import fs from 'node:fs'
 import path from 'node:path'
 import { createRequire } from 'node:module'
@@ -150,4 +151,32 @@ console.log('wrote', path.join(dir, 'sample.cbz'))
   out += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
   fs.writeFileSync(path.join(dir, 'sample.pdf'), out)
   console.log('wrote', path.join(dir, 'sample.pdf'))
+}
+
+// short.epub: four chapters of one paragraph each
+{
+  const chapters = [1, 2, 3, 4].map(n => ({ id: `s${n}`, file: `short${n}.xhtml`, title: `Chapter ${n}`, html: xhtml(`Chapter ${n}`, `<h1>Chapter ${n}</h1>${para()}`) }))
+  const opf = `<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid" xml:lang="en">
+<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+<dc:identifier id="uid">urn:uuid:7f6c1c66-0000-4000-8000-simplyreader03</dc:identifier>
+<dc:title>The Short Test Book</dc:title>
+<dc:creator>Test Author</dc:creator>
+<dc:language>en</dc:language>
+<meta property="dcterms:modified">2026-01-01T00:00:00Z</meta>
+</metadata>
+<manifest>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+${chapters.map(c => `<item id="${c.id}" href="${c.file}" media-type="application/xhtml+xml"/>`).join('\n')}
+</manifest>
+<spine>${chapters.map(c => `<itemref idref="${c.id}"/>`).join('')}</spine>
+</package>`
+  await writeZip(path.join(dir, 'short.epub'), [
+    { name: 'mimetype', data: Buffer.from('application/epub+zip') },
+    { name: 'META-INF/container.xml', data: Buffer.from(`<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>`) },
+    { name: 'OEBPS/content.opf', data: Buffer.from(opf) },
+    { name: 'OEBPS/nav.xhtml', data: Buffer.from(xhtml('Contents', `<nav epub:type="toc"><h1>Contents</h1><ol>${chapters.map(c => `<li><a href="${c.file}">${c.title}</a></li>`).join('')}</ol></nav>`)) },
+    ...chapters.map(c => ({ name: `OEBPS/${c.file}`, data: Buffer.from(c.html) })),
+  ])
+  console.log('wrote', path.join(dir, 'short.epub'))
 }

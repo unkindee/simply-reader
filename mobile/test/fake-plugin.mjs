@@ -33,7 +33,7 @@ export function fakePlugin({ FILES, CACHE, OUT, TMP }, extra = {}) {
     },
     writeBase64: async o => { const f = at(o, 'path'); fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, Buffer.from(o.data, 'base64')) },
     stat: async o => { const f = at(o, 'path'); const s = fs.existsSync(f) && fs.statSync(f); return { exists: !!s, dir: !!s && s.isDirectory(), size: s && s.isFile() ? s.size : 0 } },
-    list: async o => { const f = at(o, 'path'); const names = fs.existsSync(f) ? fs.readdirSync(f) : []; return { names, sizes: names.map(() => 0) } },
+    list: async o => { const f = at(o, 'path'); const names = fs.existsSync(f) ? fs.readdirSync(f) : []; return { names, sizes: names.map(n => { const s = fs.statSync(path.join(f, n)); return s.isFile() ? s.size : -1 }) } },
     mkdir: async o => { fs.mkdirSync(at(o, 'path'), { recursive: true }) },
     remove: async o => { fs.rmSync(at(o, 'path'), { recursive: true, force: true }) },
     rename: async o => {

@@ -328,6 +328,39 @@ test('sync: books, positions and removals go between a computer and this device'
   assert.equal(fake.secrets.dropbox, undefined)
 })
 
+test('sync: a book file that’s here already is used; a late save doesn’t bring back a removed book', async () => {
+  const { device } = await import('./sync-device.mjs')
+  const pc = device('PC 2', { primary: true, dropbox: fakeDbx() })
+  pc.addBook('Emma.epub', 'emma contents')
+  pc.addBook('Persuasion.epub', 'persuasion contents')
+  await pc.connect()
+  // files without an entry: the app ended before the library was saved, or another book of that name
+  addBook('Emma.epub', 'emma contents')
+  addBook('Persuasion.epub', 'notes on Persuasion')
+  const api = await loadApi()
+  if (!(await api.sync.info()).appKey) await api.sync.set({ appKey: 'testkey123456ab' })
+  await api.sync.connect(); await api.sync.submitCode('from dropbox')
+  assert.equal((await api.sync.now()).error, null)
+  const pathOf = async title => Object.values((await api.library.get()).books).find(b => b.title === title)?.path
+  assert.equal(await pathOf('Emma'), 'sr-book:Emma.epub')
+  assert.equal(await pathOf('Persuasion'), 'sr-book:Persuasion (2).epub')
+  assert.equal(fs.readFileSync(path.join(FILES, 'books', 'Persuasion.epub'), 'utf8'), 'notes on Persuasion')
+  assert.deepEqual(fs.readdirSync(path.join(FILES, 'sync-tmp')), [])
+  // a sync looks at the stored books in one native call, not one for each
+  const { stat, writeBase64 } = SR
+  let looked = 0
+  SR.stat = o => { if (o.path.startsWith('books/')) looked++; return stat(o) }
+  try { await api.sync.now() } finally { SR.stat = stat }
+  assert.equal(looked, 0)
+  // removed (here, or on another device) while its new cover is written
+  const ref = 'sr-book:Emma.epub', id = sha16(ref)
+  SR.writeBase64 = async o => { await writeBase64(o); await api.library.remove(id) }
+  try { await assert.rejects(api.library.upsert(ref, { cover: JPEG }), /not found/) } finally { SR.writeBase64 = writeBase64 }
+  assert.equal(await pathOf('Emma'), undefined)
+  assert.ok(!fs.existsSync(path.join(FILES, 'covers', id + '.jpg')))
+  await api.sync.disconnect({ removeDeviceFile: true })
+})
+
 test('sync: a sign-in survives Android ending the app while Dropbox’s page is open', async () => {
   let api = await loadApi()
   if (!(await api.sync.info()).appKey) await api.sync.set({ appKey: 'testkey123456ab' })

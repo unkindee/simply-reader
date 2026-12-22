@@ -9,6 +9,7 @@ import {
 import { closeImageViewer, hookBookImages } from './image-viewer.js'
 import { hideLookup, openLookup } from './lookup.js'
 import { hideShelfTip, renderShelf } from './shelf.js'
+import { mergeLists, placeOf } from '../shared/rules.mjs'
 
 // ---------------------------------------------------------------- settings
 const DEFAULTS = {
@@ -447,9 +448,10 @@ async function upgradeCovers() {
     // by id, reading libCache each time: while this waits, the user may set a cover of their
     // own (Edit details) or remove the book, and an old copy of the entry wouldn't know
     const due = b => b && !b.missing && !b.customCover && b.coverRes !== COVER_RES
-    for (const id of Object.keys(libCache)) {
-      if (restoring) break
-      if (!due(libCache[id])) continue
+    // also books that sync brings while this runs
+    const tried = new Set(), next = () => Object.keys(libCache).find(id => !tried.has(id) && due(libCache[id]))
+    for (let id; !restoring && (id = next());) {
+      tried.add(id)
       while (current) await wait(2000) // never compete with the open book
       await new Promise(r => (window.requestIdleCallback ?? setTimeout)(r))
       const b = libCache[id]
@@ -1988,7 +1990,7 @@ $('#bk-restore').onclick = () => backupBusy('Reading the backup…', async () =>
     ? `Replace this device’s library with the backup${when} (${plural(pick.books, 'book')})?\n\nThe library here (${plural(now, 'book')}) is replaced, not merged: its reading progress, highlights and notes are replaced too. A copy of it is saved first.`
     : `Restore the backup${when} with ${plural(pick.books, 'book')}?\n\nIt replaces your current library (${plural(now, 'book')}). A copy of the current library is saved first, so you can go back to it.`
   // with sync on, the other devices' changes come back after the restore
-  const synced = syncOn() ? '\n\nSync is on: books removed on your other devices stay removed, and their books and newer reading positions come back here.' : ''
+  const synced = syncOn() ? '\n\nSync is on: books and highlights removed on this device since then come back on all your devices. What your other devices added, removed or read since then comes back here.' : ''
   if (now && !confirm(question + synced)) {
     $('#bk-status').textContent = ''
     return
@@ -2140,7 +2142,7 @@ $('#sy-code-ok').onclick = () => syncBusy('Connecting…', async () => {
 $('#sy-code').addEventListener('keydown', e => { if (e.key === 'Enter') $('#sy-code-ok').click() })
 $('#sy-now').onclick = () => syncBusy('Syncing…', async () => {
   await flushAll()
-  setSyncStatus(await api.sync.now())
+  setSyncStatus(await api.sync.now(0, true)) // also what waits after a failure
   $('#sy-status').textContent = ''
 })
 // a change that wasn't saved puts the fields back and says why
@@ -2157,56 +2159,95 @@ $('#sy-disconnect').onclick = () => syncBusy('', async () => {
 })
 setInterval(() => { if (syncStatus.connected) { renderSyncButton(); if ($('#sync-dialog').open) renderSyncDialog() } }, 30000)
 
-// the open book's notes and bookmarks after another device changed them; the reader's working
-// copies would otherwise be saved over them with the next change
-async function reloadOpenNotes(entry) {
-  if (!view || !current || entry.id !== current.id) return
-  const theirs = new Map((entry.annotations ?? []).map(a => [a.value, a]))
-  for (const a of [...annotations]) {
-    const t = theirs.get(a.value)
-    if (!t || JSON.stringify({ ...a, index: undefined }) !== JSON.stringify({ ...t, index: undefined })) {
-      await eraseHighlight(a).catch(() => {})
-      annotations.splice(annotations.indexOf(a), 1)
-    }
+// The open book's highlights, notes and bookmarks after another device changed them (entry: the
+// library's). known: what this window's were made from when that was asked for, so what the reader
+// changed since stays, and goes with the next save
+async function takeNotes(entry, known) {
+  const v = view, mine = notesNow()
+  const live = new Map(annotations.map(a => [a.value, a])), draw = []
+  const text = ({ index, ...a }) => JSON.stringify(a)
+  annotations = mergeLists(known.annotations, mine.annotations, entry.annotations, 'value').map(t => {
+    const a = live.get(t.value) ?? { index: sectionOf(t) }
+    live.delete(t.value)
+    if (text(a) === text(t)) return a
+    // the same object: the note editor or the selection pop-up may be working on it
+    const { index } = a
+    for (const k of Object.keys(a)) delete a[k]
+    draw.push(Object.assign(a, t, { index }))
+    return a
+  })
+  sortAnnotations()
+  bookmarks = mergeLists(known.bookmarks, mine.bookmarks, entry.bookmarks, 'cfi').sort((a, b) => (a.fraction ?? 0) - (b.fraction ?? 0))
+  notesKnown = {
+    annotations: mergeLists(known.annotations, notesKnown.annotations, entry.annotations, 'value'),
+    bookmarks: mergeLists(known.bookmarks, notesKnown.bookmarks, entry.bookmarks, 'cfi'),
   }
-  const have = new Set(annotations.map(a => a.value))
-  for (const t of theirs.values()) {
-    if (have.has(t.value)) continue
-    const a = { ...t }
-    try { a.index = view.resolveNavigation(a.value)?.index } catch { a.index = -1 }
-    insertAnnotation(a)
-    await paintHighlight(a).catch(() => {})
-  }
-  bookmarks = [...(entry.bookmarks ?? [])]
   renderHighlights(); renderBookmarks(); updateBookmarkButton()
+  for (const a of live.values()) if (view === v) await eraseHighlight(a).catch(() => {}) // deleted there
+  for (const a of draw) if (view === v) await paintHighlight(a).catch(() => {})
 }
+
+// A page of the open book read on another device. The book isn't moved under the reader: they're
+// offered the place. The offer stays until there's a sign of them here (a key, the mouse, a touch)
+// and 12 s more: a computer left on this book, which is read on a tablet meanwhile, may show it for
+// hours. It keeps its place, so it still leads there after a page was turned here.
+let placeOffer = null // { toast, leaving }
+// a place another device was read to, whatever the size of its pages: is it on the page shown?
+function onPageShown(cfi) {
+  const page = lastLoc?.cfi
+  if (!page) return false
+  try {
+    return cfi === page || (CFI.compare(CFI.collapse(cfi), CFI.collapse(page, true)) < 0 && CFI.compare(CFI.collapse(page), CFI.collapse(cfi, true)) < 0)
+  } catch { return false }
+}
+function endPlaceOffer() { clearTimeout(placeOffer?.leaving); placeOffer?.toast.remove(); placeOffer = null }
+function offerPlace(moved) {
+  const entry = libCache[current.id]
+  if (!entry || placeOf(entry) === placeKnown.key) return // shown already: it came as the book was opened
+  endPlaceOffer()
+  const { cfi } = entry, device = moved.device || 'another device'
+  // finished there (read to the end, or marked finished, which keeps an older place): nothing to
+  // go to, and the place sent may be behind this one
+  if (moved.fraction >= FINISHED) placeOffer = { toast: toast(`Finished on ${device}`, '', Infinity) }
+  else if (cfi && !onPageShown(cfi)) {
+    const where = [moved.chapter, pct.format(moved.fraction ?? 0)].filter(Boolean).join(', ')
+    const further = (moved.fraction ?? 0) >= (lastLoc?.fraction || 0)
+    placeOffer = { toast: toast(`${further ? 'Read further' : 'Last read'} on ${device}: ${where}`, '', Infinity,
+      { label: 'Go there', run: () => { endPlaceOffer(); view?.goTo(cfi) } }) }
+  }
+}
+function watchReader(doc) { // the window, and each section of the book (a frame, whose input stays in it)
+  const here = () => { if (placeOffer) placeOffer.leaving ??= setTimeout(endPlaceOffer, 12000) }
+  for (const t of ['keydown', 'wheel', 'pointerdown', 'pointermove']) doc.addEventListener(t, here, { capture: true, passive: true })
+}
+watchReader(document)
+
+// what sync changed in the library
+async function onLibrarySynced(ev) {
+  if (restoring) return
+  let book, known, lib
+  do { // (another book may be opened while the library is asked for)
+    await notesSaving
+    book = current; known = notesKnown
+    lib = await api.library.get()
+  } while (current !== book)
+  libCache = lib.books ?? {}
+  if (book && ev.changed?.includes(book.id) && libCache[book.id]) await takeNotes(libCache[book.id], known)
+  // books that came from another device, or a cover turned off there: their own covers are made here
+  if (Object.values(libCache).some(b => !b.missing && !b.customCover && b.coverRes !== COVER_RES)) setTimeout(upgradeCovers, 3000)
+  const moved = current && current === book && ev.moved?.find(m => m.id === book.id)
+  if (moved) offerPlace(moved)
+  if (document.body.dataset.view !== 'reader') renderLibrary()
+  if (ev.added) toast(`${plural(ev.added, 'book')} added from your other devices`)
+  if (ev.removed) toast(`${plural(ev.removed, 'book')} removed on your other devices`)
+}
+let librarySynced = Promise.resolve() // one at a time, in order
 
 async function onSyncEvent(ev) {
   if (ev.type === 'status') return setSyncStatus(ev.status)
   if (restoring) return
-  if (ev.type === 'library') {
-    const lib = await api.library.get()
-    const was = libCache
-    libCache = lib.books ?? {}
-    if (current && ev.changed?.includes(current.id) && libCache[current.id]) await reloadOpenNotes(libCache[current.id])
-    // books that came from another device, or a cover turned off there: their own covers are made here
-    if (Object.values(libCache).some(b => !b.missing && !b.customCover && b.coverRes !== COVER_RES)) setTimeout(upgradeCovers, 3000)
-    const moved = current && ev.moved?.find(m => m.id === current.id)
-    // finished there (read to the end, or marked finished, which keeps an older place): nothing to
-    // go to, and the place sent may be behind this one
-    if (moved?.fraction >= FINISHED) toast(`Finished on ${moved.device || 'another device'}`, '', 6000)
-    else if (moved) {
-      const where = [moved.chapter, pct.format(moved.fraction ?? 0)].filter(Boolean).join(', ')
-      toast(`Read further on ${moved.device || 'another device'}: ${where}`, '', 12000, { label: 'Go there', run: () => {
-        const cfi = libCache[current?.id]?.cfi
-        if (cfi && view) view.goTo(cfi)
-      } })
-    }
-    if (document.body.dataset.view !== 'reader') renderLibrary()
-    const added = Object.keys(libCache).filter(id => !was[id]).length
-    if (added) toast(`${plural(added, 'book')} added from your other devices`)
-    if (ev.removed) toast(`${plural(ev.removed, 'book')} removed on your other devices`)
-  } else if (ev.type === 'stats') {
+  if (ev.type === 'library') return (librarySynced = librarySynced.then(() => onLibrarySynced(ev)).catch(console.error))
+  if (ev.type === 'stats') {
     statsCache = await api.stats.get().catch(() => statsCache)
     renderGoalStrip()
     if (libPage === 'stats') { renderGoals(); renderStats() }
@@ -2236,17 +2277,10 @@ if (api.sync) {
     if (s?.awaitingCode) openSyncDialog()
     else if (s?.removalQuestion) setTimeout(askWaitingRemoval, 2000) // once the library is up
   }).catch(() => {})
-  // fetch what other devices did when the app comes back to the front
-  let lastPoke = 0
-  const poke = () => {
-    if (!syncOn() || Date.now() - lastPoke < 20000) return
-    lastPoke = Date.now()
-    api.sync.now().catch(() => {})
-  }
-  window.addEventListener('focus', poke)
+  // send this device's last page (what the others did is fetched when the window is in front
+  // again: main and the Android adapter see that; a book's page, a frame, takes the focus)
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) poke()
-    else if (syncOn()) flushAll().then(() => api.sync.now()).catch(() => {}) // send this device's last page
+    if (document.hidden && syncOn()) flushAll().then(() => api.sync.now()).catch(() => {})
   })
 } else { $('#lib-sync').hidden = true; $('#lib-sync-menu').hidden = true }
 
@@ -2325,6 +2359,7 @@ async function openBookNow(path) {
   let book = null
   // the page this book was read to on another device (waits at most 2 s)
   if (syncOn()) await api.sync.now(2000).catch(() => {})
+  await api.sync?.reading(path).catch(() => {}) // from here on, a removal elsewhere waits until it's closed
   try {
     const [id, loaded] = await Promise.all([api.bookId(path), loadFile(path)])
     const { name, file } = loaded
@@ -2340,7 +2375,9 @@ async function openBookNow(path) {
     for (const p of [entry.pagination?.prev, entry.pagination]) // older entries have no prev
       if (p?.key && Array.isArray(p.pages)) cachePages(p.key, p.pages)
     annotations = (entry.annotations ?? []).map(a => ({ ...a }))
-    bookmarks = entry.bookmarks ?? []
+    bookmarks = [...(entry.bookmarks ?? [])]
+    notesKnown = notesNow()
+    placeKnown = { key: placeOf(entry) }
     bookPrefs = pickBookPrefs(entry.prefs) // this book's own font size, margins, zoom…
     mergeSettings()
 
@@ -2361,6 +2398,8 @@ async function openBookNow(path) {
       jumping++
       try { return await rendererGoTo(target) } finally { if (gen === jumpGen) jumping-- }
     }
+    // why the page moved (onRelocate): foliate's view leaves it out of its own event, which follows
+    renderer.addEventListener('relocate', e => { moveReason = e.detail.reason }, { capture: true })
     document.body.classList.toggle('fxl', view.isFixedLayout)
     document.body.classList.toggle('is-pdf', info.format === 'PDF')
     view.addEventListener('relocate', onRelocate)
@@ -2377,9 +2416,8 @@ async function openBookNow(path) {
     view.history.addEventListener('index-change', () => {
       $('#history-back').hidden = !(linkFollowed && view.history.canGoBack)
     })
-    for (const a of annotations) {
-      try { a.index = view.resolveNavigation(a.value)?.index } catch { a.index = -1 }
-    }
+    for (const a of annotations) a.index = sectionOf(a)
+    sortAnnotations()
 
     // header / drawer
     document.title = `${info.title} — Simply Reader`
@@ -2400,7 +2438,6 @@ async function openBookNow(path) {
     await view.init({ lastLocation: entry.cfi || null })
     renderTrackTicks()
     posReady = true
-    api.sync?.reading(path).catch(() => {})
     rememberOpenBook(path)
     schedulePagination(300)
     view.renderer.focusView?.()
@@ -2408,6 +2445,7 @@ async function openBookNow(path) {
     console.error(e)
     const shown = book && view?.book === book // then closeBookNow destroys it
     await closeBookNow()
+    api.sync?.reading(null).catch(() => {}) // (it does nothing when no page was shown yet)
     if (!shown) try { book?.destroy?.() } catch {}
     discardStored(path)
     showView('library')
@@ -2435,6 +2473,7 @@ async function closeBookNow() {
   if (!view) return
   rememberOpenBook(null)
   posReady = false
+  endPlaceOffer()
   pageAnim?.finish()
   flushReading()
   await flushPosition()
@@ -2445,6 +2484,7 @@ async function closeBookNow() {
   view.remove()
   try { book?.destroy?.() } catch (e) { console.error(e) }
   view = null; current = null; lastLoc = null; annotations = []; bookmarks = []; linkFollowed = false
+  notesKnown = null; placeKnown = null; movedUnplaced = false
   api.sync?.reading(null).catch(() => {})
   // after the awaits: a relocate during them would otherwise carry this book's page into the next
   readFraction = null; readPage = null; readLayout = null; scrolledUnits = 0; jumping = 0; jumpGen++
@@ -2480,6 +2520,10 @@ async function backToLibrary() {
 // ----- position persistence
 let pendingPos = null
 let posReady = false // the book is shown at its saved page: later moves are the reader's
+// The open book's place in the library, as this window last saw or wrote it ({ key: placeOf }). A
+// save that isn't a move of the reader's (a new layout of the page) names it, and doesn't replace
+// a place that came from another device since (ontoLatest in rules.mjs).
+let placeKnown = null
 const flushPositionSoon = debounce(flushPosition, 700)
 function queuePosition(data) {
   // a finish date travels with every position save, so it isn't lost with a failed one
@@ -2487,7 +2531,7 @@ function queuePosition(data) {
   if (finishedAt) data.finishedAt = finishedAt
   // a move the reader made stays marked until saved, though later reports replace this one
   if (pendingPos?.path === current.path && pendingPos.data.posAt) data.posAt = true
-  pendingPos = { path: current.path, data, stamp: stamp('pos', current.path) }
+  pendingPos = { path: current.path, data, known: placeKnown, stamp: stamp('pos', current.path) }
   flushPositionSoon()
 }
 async function flushPosition() {
@@ -2495,28 +2539,43 @@ async function flushPosition() {
   if (!pendingPos) return
   const p = pendingPos
   pendingPos = null
+  const posFrom = p.known.key
+  if (p.data.posAt) p.known.key = placeOf(p.data)
   try {
-    const entry = await api.library.upsert(p.path, p.data)
+    const entry = await api.library.upsert(p.path, { ...p.data, posFrom })
     libCache[entry.id] = entry
+    if (p.known.key === posFrom && placeOf(entry) === placeOf(p.data)) p.known.key = placeOf(entry)
   } catch (e) {
     console.error('position not saved', e)
     if (!/not found/i.test(e?.message) && !pendingPos && isNewest('pos', p)) pendingPos = p // tried again with the next save
   }
 }
 // highlights, notes and bookmarks: a failed save is kept and tried again (flushNotes)
-let notesPending = null
+let notesPending = null, notesSaving = null
+// The open book's notes as the library has them, as far as this window knows. A save names them,
+// so that what sync brought meanwhile from another device stays (ontoLatest in rules.mjs; the
+// window hears of that a moment later: takeNotes).
+let notesKnown = null
+const notesNow = () => ({ annotations: annotations.map(({ index, ...a }) => a), bookmarks: [...bookmarks] })
 function persistNotes() {
   if (!current) return undefined
-  notesPending = { path: current.path, data: { annotations: annotations.map(({ index, ...a }) => a), bookmarks: [...bookmarks] }, stamp: stamp('notes', current.path) }
+  const data = notesNow()
+  const from = notesPending?.path === current.path ? notesPending.from : notesKnown // one that failed goes with this one
+  notesPending = { path: current.path, data, from, stamp: stamp('notes', current.path) }
+  notesKnown = data
   return flushNotes()
 }
 function flushNotes() {
   const p = notesPending
   notesPending = null
-  return p ? api.library.upsert(p.path, p.data).catch(e => {
+  if (!p) return undefined
+  return (notesSaving = api.library.upsert(p.path, { ...p.data, notesFrom: p.from }).then(() => {
+    if (notesKnown === p.from) notesKnown = p.data // one that had failed before
+  }, e => {
     console.error('notes not saved', e)
+    if (notesKnown === p.data) notesKnown = p.from
     if (!notesPending && isNewest('notes', p)) { notesPending = p; toast('Couldn’t save your notes. They’ll be saved again shortly.', 'error', 5000) }
-  }) : undefined
+  }))
 }
 // everything pending, e.g. when the app goes to the background: Android may stop it any time after.
 // Not while a restore runs: the restore flushed first, and a save still pending (one that failed)
@@ -2537,8 +2596,13 @@ window.addEventListener('beforeunload', () => { flushAll() })
 let sliderDragging = false
 const fmtMin = m => m < 1 ? '< 1 min' : m < 60 ? `${Math.round(m)} min` : `${Math.floor(m / 60)} h ${Math.round(m % 60)} min`
 
+// 'page' and 'snap' (a turn, a swipe), 'scroll', 'navigation' (a jump, or a turn into another
+// chapter), or 'anchor': the page shown was laid out again (a new size, a font that came late), or
+// another chapter for the first time
+let moveReason = null
+let movedUnplaced = false // the reader's move was reported before the page had a place (onRelocate)
 function onRelocate(e) {
-  const d = e.detail
+  const d = e.detail, shown = lastLoc?.cfi, section = lastLoc?.section?.current
   const { fraction = 0, tocItem, time } = d
   // while a section is laid out, foliate may report its start with no fraction (NaN): not a
   // place, and it would spoil the progress bar, the learned reading speed and the page count.
@@ -2553,8 +2617,12 @@ function onRelocate(e) {
   updatePageNumbers()
   if (placed) sampleReadingSpeed(fraction)
   // a move the reader made (a page turn, a jump), not one the first display or a new layout
-  // reported: sync passes it to the other devices as this book's latest page
-  const userMove = posReady && (jumping > 0 || layoutKey() === readLayout) && d.cfi !== libCache[current?.id]?.cfi
+  // reported: sync passes it to the other devices as this book's latest page. Scrolling may also
+  // be reported for a new size. One without a place yet counts with the report that has it.
+  const moved = posReady && d.cfi !== shown && (jumping > 0 || moveReason === 'page' || moveReason === 'snap'
+    || (moveReason === 'anchor' ? d.section?.current !== section : layoutKey() === readLayout))
+  const userMove = placed && (moved || movedUnplaced)
+  movedUnplaced = !placed && (moved || movedUnplaced)
   if (placed) {
     noteReading(fraction)
     showTimeLeft(fraction, time)
@@ -2927,6 +2995,7 @@ function hookFxlSwipe(target, doc) {
 hookFxlSwipe($('#stage'), document) // the margins around a page
 
 function onDocLoad({ detail: { doc, index } }) {
+  watchReader(doc)
   if (view?.isFixedLayout) { attachFxlLayer(doc, index); hookFxlSwipe(doc, doc) }
   else hookBookImages(doc)
   doc.addEventListener('keydown', handleKey)
@@ -3554,6 +3623,7 @@ $('#sel-pop').addEventListener('click', async e => {
       else await addHighlight(makeHighlight(st, btn.dataset.color))
       st.doc.getSelection()?.removeAllRanges()
     } else {
+      keepAnnotation(st.annotation)
       st.annotation.color = btn.dataset.color
       await paintHighlight(st.annotation)
     }
@@ -3599,16 +3669,23 @@ function makeHighlight(st, color, note) {
   return a
 }
 // keep annotations in reading order
+function sortAnnotations() {
+  try { annotations.sort((x, y) => (x.index - y.index) || CFI.compare(x.value, y.value)) } catch (e) { console.warn('highlights not sorted', e) }
+}
 function insertAnnotation(a) {
   annotations.push(a)
-  annotations.sort((x, y) => (x.index - y.index) || CFI.compare(x.value, y.value))
+  sortAnnotations()
 }
+// a highlight the reader is changing that another device deleted meanwhile: it's kept
+const keepAnnotation = a => { if (!annotations.includes(a)) insertAnnotation(a) }
+const sectionOf = a => { try { return view.resolveNavigation(a.value)?.index ?? -1 } catch { return -1 } }
 async function addHighlight(a) {
   insertAnnotation(a)
   await paintHighlight(a)
 }
 async function removeHighlight(a) {
   await eraseHighlight(a)
+  if (!annotations.includes(a)) return // another device deleted it meanwhile
   annotations.splice(annotations.indexOf(a), 1)
   renderHighlights(); persistNotes()
 }
@@ -3723,13 +3800,13 @@ function renderHighlights() {
 }
 
 // ----- note editor
-let noteEdit = null // { st, annotation?, value?, color, original }
+let noteEdit = null // { st, annotation?, value?, color, original, colorWas }
 function openNoteEditor(st) {
   const ed = $('#note-editor')
   if (st.mode === 'new') locateSelection(st)
   // a note on words highlighted already edits that highlight's note
   const a = st.annotation ?? (st.mode === 'new' ? annotations.find(x => x.value === st.value) : undefined)
-  noteEdit = { st, annotation: a, color: a?.color ?? lastHighlightColor, original: a?.note ?? '' }
+  noteEdit = { st, annotation: a, color: a?.color ?? lastHighlightColor, original: a?.note ?? '', colorWas: a?.color }
   ed.querySelector('.ne-quote').textContent = (st.text ?? '').replace(/\s+/g, ' ').trim()
   ed.querySelector('.ne-title').textContent = a?.note ? 'Edit note' : 'Add note'
   const ta = $('#note-text')
@@ -3763,7 +3840,7 @@ function autosizeNote() {
 // save = true keeps what was typed; an empty note on an existing highlight removes just the note
 async function closeNoteEditor(save) {
   if (!noteEdit) return
-  const { st, annotation, color, original } = noteEdit
+  const { st, annotation, color, original, colorWas } = noteEdit
   noteEdit = null
   $('#note-editor').hidden = true
   const text = $('#note-text').value.replace(/\s+$/, '')
@@ -3773,11 +3850,13 @@ async function closeNoteEditor(save) {
   try {
     if (annotation) {
       if (st.mode === 'new') st.doc?.getSelection()?.removeAllRanges() // its words, selected again
-      const changed = text !== original || color !== annotation.color
-      if (!changed) return
-      if (text.trim()) { annotation.note = text; annotation.noteUpdated = Date.now() }
-      else { delete annotation.note; delete annotation.noteUpdated }
-      annotation.color = color
+      // only what was changed here: another device may have changed the rest meanwhile (takeNotes)
+      const edited = text !== original
+      if (!edited && color === colorWas) return
+      if (edited && text.trim()) { annotation.note = text; annotation.noteUpdated = Date.now() }
+      else if (edited) { delete annotation.note; delete annotation.noteUpdated }
+      if (color !== colorWas) annotation.color = color
+      keepAnnotation(annotation)
       renderHighlights()
       persistNotes()
       await paintHighlight(annotation)

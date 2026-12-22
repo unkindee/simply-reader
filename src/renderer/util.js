@@ -52,11 +52,13 @@ export const formatAuthor = a => {
 export const baseName = p => p.replace(/^sr-book:/, '').split(/[\\/]/).pop() // Android books are "sr-book:<file name>"
 export const stripExt = n => n.replace(/\.[^.]+$/, '')
 
+// ms: Infinity for one the caller takes away
 export function toast(msg, type = '', ms = 3500, action) {
   const t = el('div', { class: 'toast ' + type + (action ? ' has-action' : '') }, el('span', { text: msg }))
   if (action) t.append(el('button', { class: 'toast-action', text: action.label, onclick: () => { t.remove(); action.run() } }))
   $('#toasts').append(t)
-  setTimeout(() => t.remove(), ms)
+  if (ms < Infinity) setTimeout(() => t.remove(), ms)
+  return t
 }
 export const showLoading = text => { $('#loading-text').textContent = text; $('#loading').hidden = false }
 export const hideLoading = () => { $('#loading').hidden = true }

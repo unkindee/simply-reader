@@ -28,7 +28,43 @@ export const withoutStaleCover = (prev, data) => {
   return rest
 }
 
-export const cleanGoals =g => ({ dailyMinutes: goalNum(g?.dailyMinutes, 1440), yearBooks: goalNum(g?.yearBooks, 1000) })
+// Lists of notes changed on two sides since `base`: what `mine` added, edited or deleted, put
+// onto `theirs` (one edited on both sides keeps mine). key: the field that names a note.
+export function mergeLists(base, mine, theirs, key) {
+  const list = x => (x ?? []).filter(Boolean), by = x => new Map(list(x).map(n => [n[key], n]))
+  const was = by(base), own = by(mine), now = by(theirs)
+  // whatever order their fields are in
+  const text = n => JSON.stringify(Object.entries(n).filter(([, v]) => v !== undefined).sort(([a], [b]) => a < b ? -1 : 1))
+  const same = (a, b) => text(a) === text(b)
+  return [
+    ...list(mine).flatMap(n => !was.has(n[key]) || !same(was.get(n[key]), n) ? [n]
+      : now.has(n[key]) ? [now.get(n[key])] : []), // not touched here: as it is there (edited, or gone)
+    ...list(theirs).filter(n => !own.has(n[key]) && !was.has(n[key])), // new there
+  ]
+}
+// where a book was left, to compare (one marked as finished keeps its place in the book)
+export const placeOf = e => JSON.stringify([e?.cfi ?? null, e?.fraction ?? 0])
+// A save from the window for the open book, made over what the window last had from here, though
+// sync may have put another device's changes into the entry since (the window hears of them a
+// moment later). Only what the reader did goes in:
+//  posFrom    the place (placeOf) the window knew the book by: a new layout of the page shown
+//             (not a move of the reader's, posAt) doesn't replace one read on another device since
+//  notesFrom  the highlights and bookmarks the reader's changes were made to
+export function ontoLatest(prev, data) {
+  const { posFrom, notesFrom, ...out } = data
+  if (posFrom && !data.posAt && placeOf(prev) !== posFrom)
+    for (const k of ['cfi', 'fraction', 'chapter', 'excerpt', 'finishedAt']) delete out[k]
+  if (notesFrom && out.annotations) {
+    const list = mergeLists(notesFrom.annotations, out.annotations, prev.annotations, 'value')
+    const has = new Set(out.annotations.map(x => x?.value))
+    // in reading order again, if another device's came in
+    out.annotations = list.some(x => !has.has(x?.value)) ? list.sort((x, y) => (x.fraction ?? 0) - (y.fraction ?? 0)) : list
+  }
+  if (notesFrom && out.bookmarks) out.bookmarks = mergeLists(notesFrom.bookmarks, out.bookmarks, prev.bookmarks, 'cfi')
+  return out
+}
+
+export const cleanGoals = g => ({ dailyMinutes: goalNum(g?.dailyMinutes, 1440), yearBooks: goalNum(g?.yearBooks, 1000) })
 
 // One stats.add call, clamped (at most 6 hours and 10,000 pages); null when there's nothing to add
 export function cleanStatsAdd(add) {

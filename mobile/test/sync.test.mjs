@@ -7,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { pickRec, totalStats } from '../../src/shared/sync.mjs'
+import { addedAgain, furtherOn, pickRec, totalStats } from '../../src/shared/sync.mjs'
 import { fakeDropbox } from '../../scripts/fake-dropbox.mjs'
 import { TMP, tick, sha, device, clock } from './sync-device.mjs'
 const RETRY = 5 * 60e3 + 1 // a book that failed is sent again after FILE_RETRY (sync.mjs)
@@ -36,12 +36,14 @@ test('pickRec: newest wins; the main device wins a conflict; a change made after
   assert.equal(pickRec([P, skewed]), skewed)
   assert.equal(pickRec([{ at: 0, by: 'pc', pri: 1 }, { at: 0, by: 't', base: 0 }]).by, 'pc', 'legacy tie: main device')
   assert.equal(pickRec([{ at: 5, by: 'a', base: 0 }, { at: 7, by: 'b', base: 0 }]).by, 'b', 'no main device: newest')
-  const ahead = (x, y) => x.v.fraction > y.v.fraction
   const PC = { at: 100, by: 'pc', pri: 1, v: { fraction: 0.2 } }
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.7 } }], ahead).by, 'p', 'first sync, newer and further: kept')
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.1 } }], ahead).by, 'pc', 'first sync, behind: PC')
-  assert.equal(pickRec([PC, { at: 50, by: 'p', base: 0, v: { fraction: 0.7 } }], ahead).by, 'pc', 'first sync, older: PC')
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 50, v: { fraction: 0.7 } }], ahead).by, 'pc', 'had synced before: PC')
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.7 } }], furtherOn).by, 'p', 'first sync, newer and further: kept')
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.1 } }], furtherOn).by, 'pc', 'first sync, behind: PC')
+  assert.equal(pickRec([PC, { at: 50, by: 'p', base: 0, v: { fraction: 0.7 } }], furtherOn).by, 'pc', 'first sync, older: PC')
+  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 50, v: { fraction: 0.7 } }], furtherOn).by, 'pc', 'had synced before: PC')
+  const gone = { at: 100, by: 'pc', pri: 1, del: 1 }
+  assert.equal(pickRec([gone, { at: 150, by: 't', base: 50 }], addedAgain).by, 't', 'added after a removal it hadn’t heard of: kept')
+  assert.equal(pickRec([gone, { at: 90, by: 't', base: 50 }], addedAgain).by, 'pc', 'added before it: removed')
 })
 
 test('books and positions go from the PC to the tablet', async () => {
@@ -252,7 +254,7 @@ test('an open removal question holds its books until it’s answered, also while
   await tab.sync(); await pc.sync()
   assert.ok(tab.byTitle('Shelf 1') && pc.byTitle('Shelf 1'), 'kept, on both devices')
 
-  // "keep them" while a sync is between its merge and its removals: kept, and not asked again
+  // "keep them" while a sync goes on after its merge: kept, and not asked again
   for (let i = 1; i < 7; i++) pc.remove(pc.byTitle(`Shelf ${i}`).id)
   await pc.sync()
   tab.events.length = 0
@@ -262,7 +264,7 @@ test('an open removal question holds its books until it’s answered, also while
   const handle = dropbox.handle
   let release, reached
   const gate = new Promise(r => (release = r)), merged = new Promise(r => (reached = r))
-  dropbox.handle = async req => { // the listing of /v1/books comes after the merge
+  dropbox.handle = async req => { // the listing of /v1/books comes after the merge and the removals
     if (/list_folder$/.test(req.url) && String(req.body).includes('/v1/books')) { dropbox.handle = handle; reached(); await gate }
     return handle(req)
   }
@@ -319,7 +321,7 @@ test('stats are never counted twice; goals follow', async () => {
   const total = totalStats(pc.stats, pc.state.others, new Map())
   assert.equal(total.days[day].ms, 420000)
   assert.equal(total.days[day].pages, 7)
-  tick(); pc.engine.noteGoals({ dailyMinutes: 30, yearBooks: 12 })
+  pc.setGoals({ dailyMinutes: 30, yearBooks: 12 })
   await pc.sync(); await tab.sync()
   assert.deepEqual(tab.goals, { dailyMinutes: 30, yearBooks: 12 })
 })
@@ -629,7 +631,7 @@ test('a book that failed goes again as soon as its wait ends, not at the poll af
   assert.ok(pc.byTitle('Iota'))
 })
 
-test('a cover whose download failed comes at the next sync, also over a cover the book had', async () => {
+test('a cover whose download failed comes when its wait ends, also over a cover the book had', async () => {
   await tab.sync(); await pc.sync()
   const pb = pc.addBook('Hazel.epub', 'hazel contents')
   const choose = text => {
@@ -648,8 +650,8 @@ test('a cover whose download failed comes at the next sync, also over a cover th
   try { tick(); await tab.engine.now() } finally { dropbox.handle = handle }
   assert.match(tab.engine.status().error ?? '', /ERR_CONNECTION_RESET/)
   assert.equal(shown(), 'FIRSTJPEG')
-  await tab.sync()
-  assert.equal(shown(), 'SECONDJPEG', 'it came at the next sync')
+  tick(RETRY); await tab.sync()
+  assert.equal(shown(), 'SECONDJPEG')
 })
 
 test('the window is told what a sync brought also when a download after it fails', async () => {
@@ -669,7 +671,7 @@ test('the window is told what a sync brought also when a download after it fails
   assert.deepEqual(ti.annotations.map(a => a.text), ['ivy note'])
   // told, the window takes the open book's notes again, so its next save of them keeps this one
   assert.ok(tab.events.some(e => e.type === 'library' && e.changed.includes(ti.id)), 'the window is told')
-  await tab.sync()
+  tick(RETRY); await tab.sync()
   assert.ok(tab.byTitle('Juniper'))
 })
 
@@ -917,18 +919,19 @@ test('a device file written while a cover downloads doesn’t take the cover off
     }
     return handle(req)
   }
-  let during
   try {
     tick()
     const run = tab.engine.now()
     await until(() => held)
-    tab.engine.now().catch(() => {}) // focus, a page turn…: the device file goes beside it (now() returns the run held here)
-    await until(() => fs.existsSync(deviceFile(tab)) && JSON.parse(fs.readFileSync(deviceFile(tab), 'utf8')).writtenAt === clock)
-    during = JSON.parse(fs.readFileSync(deviceFile(tab), 'utf8')).books[pb.hash].cover
+    tab.read(tab.byTitle('Yew').id, 0.35)
+    tab.engine.now().catch(() => {}) // the window hidden: the page goes beside it (now() returns the run held here)
+    await until(() => fs.readFileSync(deviceFile(tab), 'utf8').includes('"fraction":0.35'))
+    await pc.sync()
+    assert.equal(pc.byTitle('Yew').fraction, 0.35)
+    assert.equal(pc.byTitle('Yew').customCover, true, 'the cover the tablet doesn’t have yet isn’t taken off')
     release()
     await run
   } finally { release?.(); dropbox.handle = handle }
-  assert.ok(during?.v, 'the cover on its way is announced with it, not as taken off')
   assert.equal(tab.engine.status().error, null)
   assert.equal(fs.readFileSync(path.join(tab.dir, 'covers', tab.byTitle('Yew').id + '.jpg'), 'utf8'), 'YEWJPEG')
 })

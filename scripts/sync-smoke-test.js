@@ -3,13 +3,14 @@
 // Run the steps in order, each one a separate start of the app (Git Bash, Windows paths):
 //
 //   SB=<empty folder>
-//   for step in pc tab pc2 tab2; do
+//   for step in pc tab pc2 tab2 open; do
 //     SYNC_STEP=$step SIMPLY_READER_APPDATA="$SB/$step" SIMPLY_READER_SYNC_FAKE="$SB/dropbox" \
 //       SIMPLY_READER_TEST_SCRIPT="$PWD/scripts/sync-smoke-test.js" timeout 180 npx electron . 2>&1 | grep '^TEST'
 //   done
 //
-// (pc2 and tab2 use the pc and tab folders again: SIMPLY_READER_APPDATA must be "$SB/pc" for pc
-// and pc2, and "$SB/tab" for tab and tab2.) Every line should be "TEST PASS". Not part of the app.
+// (pc2, tab2 and open use the pc and tab folders again: SIMPLY_READER_APPDATA must be "$SB/pc" for
+// pc, pc2 and open, and "$SB/tab" for tab and tab2.) Every line should be "TEST PASS". Not part of
+// the app.
 const path = require('path')
 const fs = require('fs')
 const { execFileSync } = require('child_process')
@@ -89,6 +90,7 @@ module.exports = async win => {
     const { title, pcFraction } = recall()
     const b = await bookNamed(title)
     check('position from the PC', Math.abs(b.fraction - pcFraction) < 1e-9, `${b.fraction} vs ${pcFraction}`)
+    check('their covers are looked for here', await until(`return Object.values((await api.library.get()).books).every(b => b.coverRes)`, 20000))
     await shot('tablet-library')
     const f = await openAndTurn(title, 6)
     check('read further on the tablet', f > pcFraction, `${f} > ${pcFraction}`)
@@ -118,6 +120,71 @@ module.exports = async win => {
   if (STEP === 'tab2') {
     check('removal reached the tablet', await until(`return document.querySelectorAll('#lib-grid .card').length === 1`, 30000))
     await shot('tablet-after-removal')
+  }
+
+  // the PC has the book open while the tablet, played here by its device file, changes it
+  if (STEP === 'open') {
+    const { title } = recall()
+    const saved = () => Object.values(JSON.parse(fs.readFileSync(path.join(SB, 'Simply Reader', 'library.json'), 'utf8')).books).find(b => b.title === title)
+    const devices = path.join(DBX, 'v1', 'devices'), me = JSON.parse(fs.readFileSync(stateFile, 'utf8')).deviceId
+    const tablet = path.join(devices, fs.readdirSync(devices).find(n => n !== me + '.json'))
+    const asTablet = change => {
+      const f = JSON.parse(fs.readFileSync(tablet, 'utf8')), now = Date.now()
+      change(f.books[saved().hash], extra => ({ at: now, by: f.device.id, base: now, ...extra }))
+      fs.writeFileSync(tablet, JSON.stringify({ ...f, writtenAt: now }))
+    }
+    await until(`return document.querySelectorAll('#lib-grid .card').length === 1`)
+    await js(`document.querySelector('#lib-grid .card').click()`)
+    await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
+    await sleep(1500)
+    key('Left'); await sleep(2000)
+
+    // a font or picture that comes late lays the page out again: not a page read here, which would
+    // be the newest place on every device
+    const before = saved()
+    await js(`document.querySelector('foliate-view').renderer.getContents()[0].doc.body.style.fontSize = '130%'`)
+    await sleep(2000)
+    check('a late font isn’t a page turned', saved().cfi !== before.cfi && JSON.stringify(saved().sync.pos) === JSON.stringify(before.sync.pos),
+      `cfi ${saved().cfi === before.cfi ? 'same' : 'new'}, pos ${before.sync.pos?.at} → ${saved().sync.pos?.at}`)
+
+    // the tablet reads on and highlights a passage; a highlight is made here meanwhile
+    const p = await js(`
+      const v = document.querySelector('foliate-view'), { doc, index } = v.renderer.getContents()[0]
+      const cfiOf = i => { const r = doc.createRange(); r.selectNodeContents(doc.querySelectorAll('p')[i]); return v.getCFI(index, r) }
+      return { theirs: cfiOf(6), fraction: +document.querySelector('#progress').value, last: v.getSectionFractions()[3] }`)
+    asTablet((b, rec) => {
+      b.a[p.theirs] = rec({ v: { value: p.theirs, color: 'green', text: 'From the tablet', chapter: '', fraction: p.fraction, created: Date.now() } })
+      b.pos = rec({ v: { cfi: 'epubcfi(/6/8!/4/2)', fraction: p.last, chapter: 'Chapter 4' } })
+    })
+    await js(`
+      const { doc } = document.querySelector('foliate-view').renderer.getContents()[0]
+      const words = [...doc.querySelectorAll('p')].map(p => p.firstChild).find(n => { const r = doc.createRange(); r.selectNodeContents(n); const b = r.getBoundingClientRect(), f = doc.defaultView.frameElement.getBoundingClientRect(); return n.length > 40 && f.left + b.left > 0 && f.left + b.right < innerWidth && b.width })
+      const r = doc.createRange(); r.setStart(words, 2); r.setEnd(words, 30)
+      doc.getSelection().removeAllRanges(); doc.getSelection().addRange(r)
+      doc.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }))
+      await new Promise(res => setTimeout(res, 100))
+      document.querySelector('#sel-pop .hl-color[data-color="yellow"]').click()`)
+    const listed = () => js(`return [...document.querySelectorAll('#tab-highlights .n-text')].map(e => e.textContent)`)
+    check('the tablet’s highlight comes into the open book', await until(`return /From the tablet/.test(document.querySelector('#tab-highlights').textContent)`, 20000))
+    await sleep(1000)
+    check('beside the one made here', (await listed()).length === 2 && saved().annotations.length === 2, JSON.stringify(await listed()))
+    const offer = await js(`return document.querySelector('#toasts').textContent`)
+    check('the tablet’s page is offered', /^Read further on Tablet: Chapter 4/.test(offer), offer)
+    check('and the page here stays', Math.abs(await js(`return +document.querySelector('#progress').value`) - p.fraction) < 0.02)
+    await shot('pc-read-further')
+    await js(`document.querySelector('#toasts .toast-action').click()`)
+    check('“Go there” goes there', await until(`return +document.querySelector('#progress').value >= ${p.last}`), `${await js(`return +document.querySelector('#progress').value`)} vs ${p.last}`)
+
+    // deleted on the tablet: it goes here too, and the next save here doesn't bring it back
+    await syncNow()
+    asTablet((b, rec) => { b.a[p.theirs] = rec({ del: 1 }) })
+    check('deleted on the tablet, and here', await until(`return document.querySelectorAll('#tab-highlights .n-text').length === 1`, 20000), JSON.stringify(await listed()))
+    await js(`document.querySelector('#btn-bookmark').click()`)
+    await sleep(1000)
+    check('a save here keeps it deleted', saved().bookmarks.length === 1 && saved().annotations.length === 1 && saved().sync.a[p.theirs]?.del === 1,
+      JSON.stringify(saved().annotations.map(a => a.text)))
+    await js(`document.querySelector('#btn-library').click()`)
+    await until(`return document.body.dataset.view === 'library'`)
   }
   check('no errors in the window', !errors.length, errors.slice(0, 3).join(' | '))
 }

@@ -20,13 +20,21 @@ export function fakeDropbox(root, { delay = 0 } = {}) {
     return out
   }
   const ok = obj => ({ status: 200, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(obj)) })
-  const fail = (status, summary) => ({ status, headers: {}, body: Buffer.from(JSON.stringify({ error_summary: summary })) })
+  const fail = (status, summary, error) => ({ status, headers: {}, body: Buffer.from(JSON.stringify({ error_summary: summary, ...(error ? { error } : {}) })) })
   const cursorOf = (p, snap) => Buffer.from(JSON.stringify({ p, snap })).toString('base64')
   const entries = (p, snap, since = {}) => [
     ...Object.entries(snap).filter(([n, r]) => since[n] !== r).map(([n, r]) => ({ '.tag': 'file', name: n, path_lower: `${p}/${n}`.toLowerCase(), rev: r, size: fs.statSync(file(`${p}/${n}`)).size })),
     ...Object.keys(since).filter(n => !(n in snap)).map(n => ({ '.tag': 'deleted', name: n, path_lower: `${p}/${n}`.toLowerCase() })),
   ]
+  // an upload in pieces: null when the next one may come, else the answer Dropbox gives (it says
+  // how much it has; for the last piece the reason is one level down)
   const sessions = new Map()
+  const refused = ({ session_id: id, offset }, last) => {
+    const s = sessions.get(id), has = s && Buffer.concat(s).length
+    if (s && has === offset) return null
+    const error = s ? { '.tag': 'incorrect_offset', correct_offset: has } : { '.tag': 'not_found' }
+    return last ? fail(409, `lookup_failed/${error['.tag']}/..`, { '.tag': 'lookup_failed', lookup_failed: error }) : fail(409, `${error['.tag']}/..`, error)
+  }
   const authed = h => /^Bearer fake-access/.test(h.authorization ?? h.Authorization ?? '')
   const stats = { requests: 0, uploads: 0, downloads: 0 }
 
@@ -83,18 +91,17 @@ export function fakeDropbox(root, { delay = 0 } = {}) {
         return ok({ session_id: id })
       }
       case 'files/upload_session/append_v2': {
-        const s = sessions.get(arg.cursor.session_id)
-        if (!s || Buffer.concat(s).length !== arg.cursor.offset) return fail(409, 'incorrect_offset/')
-        s.push(body ?? Buffer.alloc(0))
+        const no = refused(arg.cursor)
+        if (no) return no
+        sessions.get(arg.cursor.session_id).push(body ?? Buffer.alloc(0))
         return ok(null)
       }
       case 'files/upload_session/finish': {
-        const s = sessions.get(arg.cursor.session_id)
-        if (!s || Buffer.concat(s).length !== arg.cursor.offset) return fail(409, 'incorrect_offset/')
-        s.push(body ?? Buffer.alloc(0))
+        const no = refused(arg.cursor, true)
+        if (no) return no
         const f = file(arg.commit.path)
         fs.mkdirSync(path.dirname(f), { recursive: true })
-        fs.writeFileSync(f, Buffer.concat(s))
+        fs.writeFileSync(f, Buffer.concat([...sessions.get(arg.cursor.session_id), body ?? Buffer.alloc(0)]))
         sessions.delete(arg.cursor.session_id)
         stats.uploads++
         return ok({ name: path.basename(f) })
@@ -110,5 +117,5 @@ export function fakeDropbox(root, { delay = 0 } = {}) {
     }
     return fail(400, 'unknown route ' + route)
   }
-  return { handle, stats }
+  return { handle, stats, sessions }
 }

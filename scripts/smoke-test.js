@@ -307,5 +307,22 @@ module.exports = async (win, app) => {
   check('highlight keeps its page’s place', hlSaved.length && Math.abs(hlF - hlWhere.fraction) < 0.02 && hlF > hlWhere.start + 0.001,
     JSON.stringify({ ...hlWhere, saved: hlSaved }))
 
+  // --- which moves are the reader's (sync passes only those on as the newest place). Scrolling
+  // through chapters that fit on one screen, foliate first reports the next one as laid out again
+  dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path.join(BOOKS, 'short.epub')] })
+  await js(`document.querySelector('#lib-open').click(); document.querySelector('#add-menu [data-add=files]').click()`)
+  await until(`return document.body.dataset.view === 'reader' && document.querySelector('#loading').hidden`, 20000)
+  await js(`document.querySelector('#set-layout [data-val="scroll"]').click()`)
+  await sleep(1500)
+  const placeAt = () => js(`return Object.values((await window.api.library.get()).books).find(b => /short\\.epub$/i.test(b.path)).sync?.pos?.at ?? 0`)
+  const marks = [await placeAt()]
+  for (let i = 0; i < 2; i++) { key('Right'); await sleep(1500); marks.push(await placeAt()) }
+  check('scrolling into the next chapter is a page read', marks[1] > marks[0] && marks[2] > marks[1], JSON.stringify(marks))
+  await js(`document.querySelector('foliate-view').renderer.getContents()[0].doc.body.style.fontSize = '130%'`)
+  await sleep(1500)
+  check('a font that comes late isn’t', await placeAt() === marks[2])
+  await js(`document.querySelector('#btn-library').click()`)
+  await until(`return document.body.dataset.view === 'library'`)
+
   check('no renderer errors', errors.length === 0, errors.slice(0, 5).join(' || '))
 }

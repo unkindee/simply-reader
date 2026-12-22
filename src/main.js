@@ -6,7 +6,7 @@ const crypto = require('node:crypto')
 const { pathToFileURL, fileURLToPath } = require('node:url')
 const files = require('./files')
 // library rules shared with the Android version
-const { LIBRARY_FIELDS, withoutStaleCover, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
+const { LIBRARY_FIELDS, withoutStaleCover, ontoLatest, cleanGoals, applyStatsAdd, portableName, fitName, numbered, isPlainName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo, RELEASES_URL, latestRelease } = require('./shared/rules.mjs')
 
 const SUPPORTED = ['.epub', '.mobi', '.azw3', '.azw', '.kf8', '.prc', '.fb2', '.fbz', '.cbz', '.pdf']
@@ -379,6 +379,14 @@ const createWindow = async () => {
     await saveJSON(SETTINGS_FILE, settings)
   }
   win.on('close', saveBounds)
+  // In front again: fetch what the other devices did. (While it runs a change is heard of within
+  // seconds, waitForChange, but not over a connection that sleep or a lost network cut.)
+  let lastFront = 0
+  win.on('focus', () => {
+    if (!syncState?.connected || Date.now() - lastFront < 20000) return
+    lastFront = Date.now()
+    syncEngine.now()
+  })
 
   // never navigate the app window away; open web links in the default browser
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -495,7 +503,7 @@ if (!app.requestSingleInstanceLock()) {
       await pause(100) // messages sent while the window closed reach their handlers
       await Promise.allSettled([...inflight])
       // the last position and changes reach Dropbox, if that's quick
-      if (syncState?.connected) await Promise.race([syncEngine.now().catch(() => {}), pause(3000)])
+      if (syncState?.connected) await Promise.race([syncEngine.leave().catch(() => {}), pause(3000)])
       await Promise.allSettled([...writers.values()].map(w => w.running))
     }
     Promise.race([settle(), pause(5000)]).finally(() => app.quit())
@@ -608,6 +616,7 @@ ipcMain.handle('library-upsert', tracked(async (_e, p, data) => {
     data = { ...data, cover: `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}` }
   }
   const before = library.books[id] === prev ? { ...prev } : null // null: a new entry
+  if (before) data = ontoLatest(prev, data) // keeps what sync changed since the window last looked
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = data[k]
   prev.path = file
   // what the user changed, for sync (src/shared/sync.mjs); also before Dropbox is connected
@@ -1058,6 +1067,7 @@ async function restoreBackup(file) {
   // the replaced books and covers are in the safety copy
   await Promise.all([rmDir(STAGING_DIR), rmDir(REPLACED_DIR)]).catch(e => console.error('restore: cleanup', e))
   await pruneSafetyCopies(file).catch(e => console.error('restore: could not remove old safety copies', e))
+  syncEngine.changed()
   return { books: Object.keys(next.library.books).length, prefs: bk.prefs, safety: safety?.path ?? null }
 }
 
@@ -1184,11 +1194,10 @@ ipcMain.handle('settings-set', tracked(async (_e, reader) => {
 // reading goals: minutes a day and books a year (null = no goal)
 ipcMain.handle('goals-get', async () => cleanGoals((await loadSettings()).goals))
 ipcMain.handle('goals-set', tracked(async (_e, goals) => {
-  await loadSettings()
+  await Promise.all([loadSettings(), loadSyncState()])
   settings.goals = cleanGoals(goals)
+  syncEngine.noteGoals(settings.goals) // with it: a sync between the two would put the old ones back
   await saveJSON(SETTINGS_FILE, settings)
-  await loadSyncState()
-  syncEngine.noteGoals(settings.goals)
   await saveSyncState().catch(logWriteError(SYNC_FILE))
   syncEngine.changed()
   return settings.goals
@@ -1558,6 +1567,10 @@ async function storeDownloaded(tmp, name, hash) {
   }
 }
 
+// Files that sync brings go into the library's folders when no backup or restore is at work: a
+// restore moves those folders away and puts others in their place
+const intoLibrary = job => exclusive(async () => { await assertNoUnfinishedRestore(); return job() })
+
 const syncHost = {
   platform: process.platform,
   appKey: dropboxKey,
@@ -1583,6 +1596,7 @@ const syncHost = {
     return changed
   },
   ownStats: () => syncLib.ownStatsByHash(stats, library),
+  goals: () => cleanGoals(settings?.goals),
   bookRef: async e => (await exists(e.path)) ? e.path : null,
   coverRef: async e => {
     const f = path.join(COVERS_DIR, e.id + '.jpg')
@@ -1593,7 +1607,7 @@ const syncHost = {
     return path.join(SYNC_TMP, `${crypto.randomBytes(6).toString('hex')}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`)
   },
   dropTemp: tmp => fs.rm(tmp, { force: true }).catch(() => {}),
-  placeBook: (tmp, name, hash) => storeDownloaded(tmp, name, hash),
+  placeBook: (tmp, name, hash) => intoLibrary(() => storeDownloaded(tmp, name, hash)),
   async addEntry(file, fields) {
     const id = bookId(file)
     if (library.books[id]) return library.books[id]
@@ -1611,8 +1625,10 @@ const syncHost = {
     }).catch(err => console.error('sync: could not delete the files', err))
   },
   async writeCover(e, tmp) {
-    await fs.mkdir(COVERS_DIR, { recursive: true })
-    await files.rename(tmp, path.join(COVERS_DIR, e.id + '.jpg'))
+    await intoLibrary(async () => {
+      await fs.mkdir(COVERS_DIR, { recursive: true })
+      await files.rename(tmp, path.join(COVERS_DIR, e.id + '.jpg'))
+    })
     e.cover = `app://reader${COVERS_ROUTE}${e.id}.jpg?v=${Date.now()}`
     e.customCover = true
   },
@@ -1628,10 +1644,21 @@ async function startSync() {
   syncEngine.start()
   // while the app runs, a change made on another device is fetched within seconds
   const pause = ms => new Promise(r => setTimeout(r, ms))
-  for (;;) {
-    if (!syncState.connected || !syncState.cursor) { await pause(20000); continue }
-    try { if (await syncEngine.waitForChange(120)) await syncEngine.now() }
-    catch (e) { console.warn('sync: waiting for changes', e.message); await pause(60000) }
+  for (let failed = 0; ;) {
+    const { connected, cursor } = syncState
+    if (!connected || !cursor) { await pause(20000); continue }
+    try {
+      const changed = await syncEngine.waitForChange(120)
+      failed = 0
+      if (!changed) continue
+      await syncEngine.now(60000) // not for the files that go up or down after it
+      // the change is still there to fetch (that sync failed, or waits behind a large file):
+      // asking again at once would get the same answer, over and over
+      if (syncState.cursor === cursor) await pause(60000)
+    } catch (e) {
+      console.warn('sync: waiting for changes', e.message)
+      await pause(Math.min(60000, 5000 * 2 ** failed++)) // soon after sleep or a short outage, then less often
+    }
   }
 }
 
@@ -1708,7 +1735,7 @@ ipcMain.handle('sync-code', async (_e, code) => {
 })
 ipcMain.handle('sync-cancel', () => { cancelAuthWait(); pendingAuth = null })
 ipcMain.handle('sync-disconnect', async (_e, opts) => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() })
-ipcMain.handle('sync-now', (_e, wait) => syncEngine.now(typeof wait === 'number' ? wait : 0).then(() => syncEngine.status()))
+ipcMain.handle('sync-now', (_e, wait, retry) => syncEngine.now(typeof wait === 'number' ? wait : 0, retry === true).then(() => syncEngine.status()))
 ipcMain.handle('sync-set', async (_e, o = {}) => {
   await loadSyncState()
   if ('appKey' in o) {

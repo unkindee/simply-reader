@@ -66,7 +66,7 @@ contextBridge.exposeInMainWorld('api', {
     submitCode: code => ipcRenderer.invoke('sync-code', code),
     cancel: () => ipcRenderer.invoke('sync-cancel'),
     disconnect: opts => ipcRenderer.invoke('sync-disconnect', opts),
-    now: wait => ipcRenderer.invoke('sync-now', wait),
+    now: (wait, retry) => ipcRenderer.invoke('sync-now', wait, retry),
     set: o => ipcRenderer.invoke('sync-set', o),
     reading: p => ipcRenderer.invoke('sync-reading', p),
     answerRemoval: (ok, id) => ipcRenderer.invoke('sync-answer', ok, id),

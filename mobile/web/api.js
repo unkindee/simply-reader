@@ -6,7 +6,7 @@
 // Books are referred to as "sr-book:<file name>", the file being filesDir/books/<file name>.
 // A book's id is sha1(ref).slice(0, 16), the desktop formula applied to the ref.
 import {
-  LIBRARY_FIELDS, withoutStaleCover, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
+  LIBRARY_FIELDS, withoutStaleCover, ontoLatest, cleanGoals, cleanStatsAdd, applyStatsAdd, portableName, fitName, numbered, isPlainName, isSupportedName, ymd, ymdhm,
   lookupTerm, definitionURL, wikipediaURL, coverURLAllowed, searchBookInfo, RELEASES_URL, latestRelease,
 } from '../shared/rules.mjs'
 import { createSync, stampChanges, ownStatsByHash, totalStats, pkcePair, authorizeURL, validAppKey, DROPBOX_APP_KEY } from '../shared/sync.mjs'
@@ -145,13 +145,23 @@ async function libraryUpsert(ref, data) {
   const id = await bookId(ref)
   // never create an entry for a file that isn't there
   if (!library.books[id] && !await exists('books/' + name)) throw new Error('File not found')
-  const prev = library.books[id] ?? { id, path: ref, added: Date.now(), annotations: [], bookmarks: [] }
+  const existed = library.books[id]
+  let prev = existed ?? { id, path: ref, added: Date.now(), annotations: [], bookmarks: [] }
   data = { ...withoutStaleCover(prev, data) }
   if (typeof data.cover === 'string' && data.cover.startsWith('data:image/jpeg;base64,')) {
     await SR.writeBase64({ path: `covers/${id}.jpg`, data: data.cover.slice(data.cover.indexOf(',') + 1) })
     data.cover = `app://reader${COVERS_ROUTE}${id}.jpg?v=${Date.now()}`
   } else if (typeof data.cover === 'string') data.cover = storedCover(data.cover, await coverBase())
+  // As on desktop: the book may have been removed (here or on another device, or a restore
+  // replaced the library) while the cover was written, and putting `prev` back would undo that
+  const now = library.books[id]
+  if (existed && now !== existed) {
+    if (!now) await removePath(`covers/${id}.jpg`).catch(() => {})
+    throw new Error('File not found')
+  }
+  if (!existed && now) prev = now // added meanwhile by another save
   const before = library.books[id] === prev ? { ...prev } : null // null: a new entry
+  if (before) data = ontoLatest(prev, data) // keeps what sync changed since the window last looked
   // copies, as IPC would make: the window keeps changing its own objects
   for (const k of LIBRARY_FIELDS) if (k in data) prev[k] = structuredClone(data[k])
   prev.path = ref
@@ -555,6 +565,7 @@ async function restoreBackup(file) {
   await removePath(JOURNAL).catch(e => console.error('restore: journal', e))
   await Promise.all([removePath(STAGING), removePath(REPLACED), removePath('restore', 'cache')]).catch(e => console.error('restore: cleanup', e))
   await pruneSafetyCopies().catch(e => console.error('restore: could not remove old safety copies', e))
+  syncEngine.changed()
   return { books: Object.keys(next.library.books).length, prefs: bk.prefs, safety }
 }
 
@@ -583,6 +594,14 @@ const loadSyncState = () => (syncStateLoad ??= ready().then(() => readJSON('sync
   return syncState
 }))
 const saveSyncState = () => writeJSON('sync.json', syncState)
+// Files that sync brings go into the library's folders when no backup or restore is at work: a
+// restore moves those folders away and puts others in their place
+const intoLibrary = job => exclusive(async () => { await assertNoUnfinishedRestore(); return job() })
+// name → size of every stored book, in one call (a call to native code for each book adds up)
+const storedSizes = async () => {
+  const { names, sizes } = await SR.list({ path: 'books' })
+  return new Map(names.map((n, i) => [n, sizes[i]]))
+}
 const syncHost = {
   platform: 'android',
   // not in the code: the user pastes it once per device (sync.json appKey)
@@ -607,17 +626,23 @@ const syncHost = {
   saveCache: () => writeJSON('sync-cache.json', syncCache),
   library: () => loadLibrary(),
   saveLibrary: () => saveLibrary(),
-  async describe(e) {
+  stored: () => storedSizes().catch(() => null),
+  async describe(e, stored) {
     if (!isRef(e.path)) return false
-    const st = await SR.stat({ path: bookFile(e.path) })
-    if (!st.exists) return false
     const name = refName(e.path)
+    let size = stored?.get(name)
+    if (size == null) { // not there when they were listed: one just added, or missing
+      const st = await SR.stat({ path: bookFile(e.path) })
+      if (!st.exists) return false
+      size = st.size
+    }
     let changed = false
-    if (!e.hash || e.size !== st.size) { e.hash = (await SR.hashFile({ path: bookFile(e.path) })).sha256; changed = true }
-    if (e.storedName !== name || e.size !== st.size) { e.storedName = name; e.size = st.size; changed = true }
+    if (!e.hash || e.size !== size) { e.hash = (await SR.hashFile({ path: bookFile(e.path) })).sha256; changed = true }
+    if (e.storedName !== name || e.size !== size) { e.storedName = name; e.size = size; changed = true }
     return changed
   },
   ownStats: () => ownStatsByHash(stats, library),
+  goals: () => cleanGoals(settings?.goals),
   bookRef: async e => isRef(e.path) && await exists(bookFile(e.path)) ? bookFile(e.path) : null,
   coverRef: async e => {
     const st = await SR.stat({ path: `covers/${e.id}.jpg` })
@@ -625,16 +650,24 @@ const syncHost = {
   },
   tempRef: async name => `${SYNC_TMP}/${hex(crypto.getRandomValues(new Uint8Array(6)))}-${String(name).replace(/[^\w.-]/g, '_').slice(-40)}`,
   dropTemp: tmp => removePath(tmp).catch(() => {}),
-  async placeBook(tmp, name, hash) {
-    if ((await SR.hashFile({ path: tmp })).sha256 !== hash) { await removePath(tmp); return null }
+  placeBook: (tmp, name, hash) => intoLibrary(async () => {
+    const got = await SR.hashFile({ path: tmp })
     const base = fitName(portableName(name))
-    if (!isSupportedName(base)) { await removePath(tmp); return null }
-    const taken = new Set((await listDir('books')).map(n => n.toLowerCase()))
-    let fileName = base
-    for (let n = 2; taken.has(fileName.toLowerCase()); n++) fileName = numbered(base, n)
-    await SR.rename({ from: tmp, to: `books/${fileName}` })
-    return 'sr-book:' + fileName
-  },
+    if (got.sha256 !== hash || !isSupportedName(base)) { await removePath(tmp); return null }
+    const there = new Map([...await storedSizes()].map(([n, size]) => [n.toLowerCase(), { n, size }]))
+    for (let n = 1; ; n++) {
+      const fileName = n === 1 ? base : numbered(base, n), same = there.get(fileName.toLowerCase())
+      if (!same) {
+        await SR.rename({ from: tmp, to: `books/${fileName}` })
+        return 'sr-book:' + fileName
+      }
+      // the same file, still here (its entry was lost: the app ended before it was saved)
+      if (same.size === got.size && (await SR.hashFile({ path: `books/${same.n}` })).sha256 === hash) {
+        await removePath(tmp)
+        return 'sr-book:' + same.n
+      }
+    }
+  }),
   async addEntry(ref, fields) {
     const id = await bookId(ref)
     if (library.books[id]) return library.books[id]
@@ -652,7 +685,7 @@ const syncHost = {
     })
   },
   async writeCover(e, tmp) {
-    await SR.rename({ from: tmp, to: `covers/${e.id}.jpg` })
+    await intoLibrary(() => SR.rename({ from: tmp, to: `covers/${e.id}.jpg` }))
     e.cover = `app://reader${COVERS_ROUTE}${e.id}.jpg?v=${Date.now()}`
     e.customCover = true
   },
@@ -666,7 +699,7 @@ const startSync = async () => {
   await Promise.all([loadSyncState(), loadLibrary(), loadStats(), loadSettings()])
   await removePath(SYNC_TMP).catch(() => {})
   syncEngine.start()
-  App.addListener('resume', () => { if (syncState.connected) syncEngine.now() })
+  App.addListener('resume', () => { if (syncState.connected) syncEngine.now(0, true) })
   // Android may stop the app any time after it leaves the screen: send this device's last page
   App.addListener('pause', () => { if (syncState.connected) setTimeout(() => syncEngine.now(), 300) })
 }
@@ -713,7 +746,7 @@ const syncApi = {
   },
   cancel: async () => { await loadSyncState(); await dropSignIn() },
   disconnect: async opts => { await syncEngine.disconnect(opts ?? {}); return syncEngine.status() },
-  now: async wait => { await syncEngine.now(typeof wait === 'number' ? wait : 0); return syncEngine.status() },
+  now: async (wait, retry) => { await syncEngine.now(typeof wait === 'number' ? wait : 0, retry === true); return syncEngine.status() },
   async set(o = {}) {
     await loadSyncState()
     if ('appKey' in o) {
@@ -801,8 +834,8 @@ window.api = {
     set: async g => {
       await Promise.all([loadSettings(), loadSyncState()])
       settings.goals = cleanGoals(g)
+      syncEngine.noteGoals(settings.goals) // with it: a sync between the two would put the old ones back
       await saveSettings()
-      syncEngine.noteGoals(settings.goals)
       await saveSyncState().catch(console.error)
       syncEngine.changed()
       return settings.goals
