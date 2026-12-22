@@ -11,7 +11,8 @@
 // Every synced value carries a change record: when it changed (at), on which device (by), and
 // either pri (made on a main device) or base (the newest main-device file the device that made
 // it had merged). The newest change wins, except that a main device wins a conflict: a change
-// made on another device that hadn't seen the main device's change loses to it (see pickRec).
+// made on another device that hadn't seen the main device's change loses to it (see pickRec). A
+// reading position that's newer and further on is kept all the same (furtherOn).
 
 export const SYNC_FORMAT = 1
 export const DROPBOX_APP_KEY = '' // not in the code: each device keeps the key the user pasted (sync.json appKey)
@@ -66,9 +67,10 @@ export function pickRec(cands, ahead) {
   const kept = ahead ? cands.filter(r => !r.pri && r.at > best.at && ahead(r, best)) : []
   return kept.length ? newest(kept) : best
 }
-// A device's first sync (base 0: it never saw a main-device file) keeps a reading position of its
-// own that's newer and further on: reading done on a phone before it was connected isn't sent back
-export const furtherOn = (x, y) => !x.base && (x.v?.fraction ?? 0) > (y.v?.fraction ?? 0)
+// A reading position that's newer and further on is kept, also against a main device's: what was
+// read offline, by a tablet that missed the computer's last page or a phone that wasn't connected
+// yet, isn't sent back
+export const furtherOn = (x, y) => (x.v?.fraction ?? 0) > (y.v?.fraction ?? 0)
 // A book added after it was removed stays, also when its device hadn't heard of the removal
 export const addedAgain = (x, y) => !x.del && !!y.del
 // A value from before sync with nothing in it was never set: it doesn't compete with one that

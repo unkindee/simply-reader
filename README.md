@@ -178,7 +178,7 @@ Reading time counts only while a book is open, the window is visible, and you're
 - Books added on one device appear on the others; a book removed on one is removed everywhere (removing many at once asks first).
 - Reading positions, highlights, notes, bookmarks, collections, edited details and custom covers follow you. If you read further on another device while a book is open, a note offers to go there.
 - Reading stats and goals count every device's reading, once.
-- One device is the **main device** (a computer, by default): when two devices change the same thing before they sync, its version is kept. The exception is a device's first sync: if you read further on it, more recently, before connecting it, it keeps its page and the others follow.
+- One device is the **main device** (a computer, by default): when two devices change the same thing before they sync, its version is kept. The exception is your place in a book: the page you read last is kept if it's also the furthest on, so what you read offline isn't lost.
 - After you restore a backup, newer changes from your devices come back. Books and highlights you had removed on that device since the backup return on all of them.
 - Simply Reader only sees its own folder in your Dropbox (**Apps › <your app's name>**). Disconnecting keeps everything on the device.
 

@@ -1,6 +1,6 @@
 # Simply Reader sync: plan
 
-Status: built (desktop and Android), not released yet. The Dropbox app key is not in the code: each device asks for it once (Sync dialog) and keeps it in `sync.json`. Where the code differs from this plan, the code and the Sync section of CLAUDE.md are right. The main change: **the PC wins conflicts**. Each change record carries `pri` (made on the main device) and `base` (the newest main-device file the device had seen), so a concurrent change, or a device joining with its own copy, keeps the PC's version, while a later change made after seeing the PC's wins.
+Status: built (desktop and Android), not released yet. The Dropbox app key is not in the code: each device asks for it once (Sync dialog) and keeps it in `sync.json`. Where the code differs from this plan, the code and the Sync section of CLAUDE.md are right. The main change: **the PC wins conflicts**. Each change record carries `pri` (made on the main device) and `base` (the newest main-device file the device had seen), so a concurrent change, or a device joining with its own copy, keeps the PC's version, while a later change made after seeing the PC's wins. The exception is a reading position that's newer and further on: it's kept, also against the PC's.
 
 Goal: read on the PC, continue on the tablet or phone at the latest page. Books, reading positions, highlights, notes, bookmarks, collections, edits and reading stats are the same on every device. Adding or removing a book on one device adds or removes it everywhere.
 

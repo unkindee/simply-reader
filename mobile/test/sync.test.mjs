@@ -37,10 +37,11 @@ test('pickRec: newest wins; the main device wins a conflict; a change made after
   assert.equal(pickRec([{ at: 0, by: 'pc', pri: 1 }, { at: 0, by: 't', base: 0 }]).by, 'pc', 'legacy tie: main device')
   assert.equal(pickRec([{ at: 5, by: 'a', base: 0 }, { at: 7, by: 'b', base: 0 }]).by, 'b', 'no main device: newest')
   const PC = { at: 100, by: 'pc', pri: 1, v: { fraction: 0.2 } }
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.7 } }], furtherOn).by, 'p', 'first sync, newer and further: kept')
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 0, v: { fraction: 0.1 } }], furtherOn).by, 'pc', 'first sync, behind: PC')
-  assert.equal(pickRec([PC, { at: 50, by: 'p', base: 0, v: { fraction: 0.7 } }], furtherOn).by, 'pc', 'first sync, older: PC')
-  assert.equal(pickRec([PC, { at: 150, by: 'p', base: 50, v: { fraction: 0.7 } }], furtherOn).by, 'pc', 'had synced before: PC')
+  for (const base of [0, 50]) { // its first sync, or one that missed the PC's last page
+    assert.equal(pickRec([PC, { at: 150, by: 'p', base, v: { fraction: 0.7 } }], furtherOn).by, 'p', 'newer and further on: kept')
+    assert.equal(pickRec([PC, { at: 150, by: 'p', base, v: { fraction: 0.1 } }], furtherOn).by, 'pc', 'newer, but behind: PC')
+    assert.equal(pickRec([PC, { at: 50, by: 'p', base, v: { fraction: 0.7 } }], furtherOn).by, 'pc', 'further on, but older: PC')
+  }
   const gone = { at: 100, by: 'pc', pri: 1, del: 1 }
   assert.equal(pickRec([gone, { at: 150, by: 't', base: 50 }], addedAgain).by, 't', 'added after a removal it hadn’t heard of: kept')
   assert.equal(pickRec([gone, { at: 90, by: 't', base: 50 }], addedAgain).by, 'pc', 'added before it: removed')
@@ -95,13 +96,13 @@ test('the first words of the page travel with the position, and only with it', a
   assert.notEqual(t.excerpt?.cfi, t.cfi)
 })
 
-test('a conflict (both read the same book before syncing) goes to the PC', async () => {
+test('a conflict (both changed the same book before syncing) goes to the PC', async () => {
   const pb = pc.byTitle('Beta'), tb = tab.byTitle('Beta')
-  pc.read(pb.id, 0.3)
-  tab.read(tb.id, 0.9) // later, but the tablet hasn't seen the PC's page
+  pc.read(pb.id, 0.3); pc.upsert(pb.id, { collections: ['PC'] })
+  tab.read(tb.id, 0.2); tab.upsert(tb.id, { collections: ['Tablet'] }) // later, but the tablet hasn't seen the PC's
   await tab.sync(); await pc.sync(); await tab.sync()
-  assert.equal(pc.byTitle('Beta').fraction, 0.3)
-  assert.equal(tab.byTitle('Beta').fraction, 0.3)
+  for (const d of [pc, tab]) assert.deepEqual([d.byTitle('Beta').fraction, d.byTitle('Beta').collections], [0.3, ['PC']], d.name)
+  // (a page read further on is kept: sync-cases.test.mjs)
 })
 
 test('highlights and bookmarks merge; a deletion stays deleted', async () => {

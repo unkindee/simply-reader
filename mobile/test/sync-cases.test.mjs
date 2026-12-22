@@ -452,6 +452,29 @@ test('a book marked as unread is unread on every device', async () => {
   }
 })
 
+test('what was read further on offline isn’t sent back to the main device’s older page', async () => {
+  const { devices: [pc, tab] } = setup('PC*', 'Tablet')
+  const a = pc.addBook('Alder.epub', 'alder contents')
+  pc.read(a.id, 0.2)
+  await pc.connect(); await tab.connect()
+  const t = tab.byTitle('Alder'), both = (f, why) => { for (const d of [pc, tab]) assert.equal(d.byTitle('Alder').fraction, f, `${d.name}: ${why}`) }
+  pc.read(a.id, 0.25); await pc.sync() // the tablet is off, and misses this page
+  tab.read(t.id, 0.6)
+  await tab.sync(); await pc.sync(); await tab.sync()
+  both(0.6, 'newer and further on')
+  pc.read(a.id, 0.3)
+  await pc.sync(); await tab.sync()
+  both(0.3, 'read on the PC after that, though further back')
+  pc.read(a.id, 0.5); await pc.sync()
+  tab.read(t.id, 0.4)
+  await tab.sync(); await pc.sync()
+  both(0.5, 'newer but behind: the main device’s')
+  tab.read(t.id, 0.9)
+  pc.read(a.id, 0.7); await pc.sync()
+  await tab.sync(); await pc.sync()
+  both(0.7, 'further on but older: the main device’s')
+})
+
 test('a device joining keeps what the main device never set', async () => {
   const { devices: [pc, tab] } = setup('PC*', 'Tablet')
   pc.addBook('Alder.epub', 'alder contents')
